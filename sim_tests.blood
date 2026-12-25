@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace fanbar
+
+// More simulated Macs, and ways to look at them, for the tests.
+
+fn Sim.uppercase_mode() -> Sim {
+    let s = Sim.without_mode_key()
+    s.put(code("F0Md"), byte(0))
+    s
+}
+
+/// An older Intel Mac: big-endian fixed point speeds and one `FS! ` bit mask.
+fn Sim.intel() -> Sim {
+    let s = with_fans([(1800.0, 1200.0, 5500.0), (1700.0, 1000.0, 5000.0)], true)
+    let mask: Vec<u8> = [0, 0]
+    s.put(code("FS! "), Value.of("ui16", mask))
+    s
+}
+
+fn Sim.without_mode_key() -> Sim { with_fans([(1500.0, 1200.0, 6000.0)], false) }
+fn Sim.fanless() -> Sim { with_fans([], false) }
+
+fn Sim.set_byte(mut s: Sim, key: str, x: u8) { s.put(code(key), byte(x)) }
+fn Sim.set_float(mut s: Sim, key: str, x: f32) { s.put(code(key), float(x)) }
+fn Sim.byte_at(s: Sim, key: str) -> u8 { (s.get(code(key)) ?? byte(255)).bytes[0] }
+fn Sim.rpm(s: Sim, key: str) -> f32 {
+    let v = s.get(code(key)) ?? Value {}
+    if v.size == 4 { v.f32_at_start() } else { v.u16_at_start().to_f32() / 4.0 }
+}

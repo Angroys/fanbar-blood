@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace fanbar
+
+const PRESETS: [str; 4] = ["silent", "balanced", "performance", "extreme"]
+
+priv fn named(name: str) -> Curve { preset(name) ?? Curve.new([]) }
+
+priv fn extreme(step: f32) -> Curve { Curve.with_tuning(named("extreme").points, 2.0, step) }
+
+priv fn converge(c: Curve, celsius: f64, start: f32) -> (f32, u64) {
+    let current = start
+    for ticks in 0..100 {
+        let next = c.next_fraction(celsius, .Some(current))
+        if !c.should_apply(next, .Some(current)) { return (current, ticks) }
+        current = next
+    }
+    (-1.0, 100)
+}
+
+test "passes through every point and is flat outside" {
+    for name in PRESETS {
+        let c = named(name)
+        for p in c.points { assert (c.fraction_at(p.celsius) - p.fraction).abs() < 0.000001 }
+        let last = c.points[4].fraction
+        assert c.fraction_at(-20.0) == 0.0
+        assert c.fraction_at(130.0) == last
+        // An unknown temperature runs fast.
+        assert c.fraction_at(std.f64.NAN) == last
+    }
+}
+
+test "never slows down as the temperature rises" {
+    for name in PRESETS {
+        let c = named(name)
+        let before: f32 = 0.0
+        for i in 0..1200 {
+            let s = c.fraction_at(i.to_f64() / 10.0)
+            assert s >= before - 0.000001 && s >= 0.0 && s <= 1.0
+            before = s
+        }
+    }
+}
+
+test "a minimum step is never lost in the deadband" {
+    let c = extreme(MIN_STEP)
+    for percent in 0..100 {
+        let previous = percent.to_f32() / 100.0
+        let next = c.next_fraction(88.0, .Some(previous))
+        assert next > previous && c.should_apply(next, .Some(previous))
+    }
+    for percent in 1..101 {
+        let previous = percent.to_f32() / 100.0
+        let next = c.next_fraction(30.0, .Some(previous))
+        assert next < previous && c.should_apply(next, .Some(previous))
+    }
+}
+
+/// The same expected values as the original's test for its issue 209.
+test "converges like the original" {
+    let c = extreme(MIN_STEP)
+    assert converge(c, 88.0, 0.66) == (1.0, 17)
+    assert converge(c, 35.0, 1.0) == (0.0, 50)
+}
+
+test "hysteresis delays slowing down only" {
+    let c = named("balanced")
+    let at_65 = c.fraction_at(65.0)
+    assert c.next_fraction(64.0, .Some(at_65)) == at_65
+    assert c.next_fraction(60.0, .Some(at_65)) < at_65
+    assert c.next_fraction(66.0, .Some(at_65)) > at_65
+}
+
+test "changes are rate limited" {
+    let c = named("extreme")
+    assert (c.next_fraction(95.0, .Some(0.3)) - 0.35).abs() < 0.000001
+    assert (c.next_fraction(20.0, .Some(0.3)) - 0.25).abs() < 0.000001
+    assert c.next_fraction(95.0, .None) == 1.0
+}
+
+test "unsafe points are cleaned up" {
+    let c = Curve.with_tuning([Point { celsius: 200.0, fraction: 5.0 }, Point { celsius: 100.0, fraction: 0.9 }, Point { celsius: -5.0, fraction: -1.0 }, Point { celsius: std.f64.NAN, fraction: 0.5 }], 99.0, 9.0)
+    assert c.points == [Point { celsius: 30.0, fraction: 0.0 }, Point { celsius: 99.0, fraction: 0.9 }, Point { celsius: 100.0, fraction: 1.0 }]
+    assert c.hysteresis == MAX_HYSTERESIS && c.max_step == MAX_STEP
+    assert Curve.new([]) == named("balanced")
+    assert Curve.new([Point { celsius: 50.0, fraction: 0.5 }]).points.len() == 2
+}
+
+test "parses curves and rejects bad ones" {
+    let c = Curve.parse("45:0, 60:30,85:100")?
+    assert c.points[1] == Point { celsius: 60.0, fraction: 0.3 }
+    let bad: Vec<str> = ["", "45", "45:0", "45:0,60:130", "10:0,60:30", "45:50,60:20", "45:0,x:1", "45:NaN,60:1", "31:1,32:1,33:1,34:1,35:1,36:1,37:1,38:1,39:1"]
+    for b in bad { assert (try Curve.parse(b)) is .Err(_) }
+}

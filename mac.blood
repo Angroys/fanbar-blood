@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+/// The macOS functions and messages this app uses, called straight from Blood.
+namespace fanbar
+
+/// An Objective-C or CoreFoundation object. Copying it does not retain it.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct Class { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct Sel { priv raw: u64 }
+
+/// One kqueue event.
+@derive(Copy)
+@repr(C)
+pub struct KEvent { ident: u64 = 0, filter: i16 = 0, flags: u16 = 0, filter_flags: u32 = 0, data: i64 = 0, user: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct TimeSpec { seconds: i64 = 0, ns: i64 = 0 }
+
+pub extern service Mac {
+    fn pool_push() -> Obj = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: Obj) = "objc_autoreleasePoolPop"
+    fn sel_register(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn sel_name(s: Sel) -> Option<str> = "sel_getName"
+    fn find_class(name: std.ffi.CStr) -> Option<Class> = "objc_getClass"
+    fn class_pair(parent: Class, name: std.ffi.CStr, extra: u64) -> Option<Class> = "objc_allocateClassPair"
+    fn class_register(c: Class) = "objc_registerClassPair"
+    fn class_method(c: Class, name: Sel, code: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    /// The extra bytes that were asked for when the class was made.
+    fn class_storage(c: Class) -> std.ffi.MutPtr<u8> = "object_getIndexedIvars"
+
+    @objc_class("NSObject") fn object_class() -> Class
+    @objc_class("NSString") fn string_class() -> Class
+    @objc_class("NSNumber") fn number_class() -> Class
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> Class
+    @objc_class("NSApplication") fn app_class() -> Class
+    @objc_class("NSWorkspace") fn workspace_class() -> Class
+    @objc_class("NSStatusBar") fn bar_class() -> Class
+    @objc_class("NSMenu") fn menu_class() -> Class
+    @objc_class("NSMenuItem") fn item_class() -> Class
+    @objc_class("NSFont") fn font_class() -> Class
+    @objc_class("NSTimer") fn timer_class() -> Class
+    @objc_class("NSRunLoop") fn loop_class() -> Class
+
+    @objc("alloc") fn alloc(c: Class) -> Obj
+    @objc("new") fn new(c: Class) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("isKindOfClass:") fn is_kind(o: Obj, c: Class) -> bool
+    @objc("initWithBytes:length:encoding:") fn string_init(o: Obj, @ptr bytes: [u8], len: u64, encoding: u64) -> Option<Obj>
+    @objc("UTF8String") fn string_text(o: Obj) -> Option<str>
+    @objc("count") fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj
+    @objc("numberWithInt:") fn number(c: Class, n: i32) -> Obj
+    @objc("setObject:forKey:") fn dictionary_set(d: Obj, value: Obj, key: Obj)
+
+    @objc("sharedApplication") fn app(c: Class) -> Obj
+    @objc("setActivationPolicy:") fn app_policy(a: Obj, policy: i64) -> bool
+    @objc("run") fn app_run(a: Obj)
+    @objc("setDelegate:") fn set_delegate(o: Obj, d: Option<Obj>)
+    @objc("sharedWorkspace") fn workspace(c: Class) -> Obj
+    @objc("notificationCenter") fn workspace_center(w: Obj) -> Obj
+    @objc("addObserver:selector:name:object:") fn observe(center: Obj, by: Obj, action: Sel, name: Option<Obj>, from: Option<Obj>)
+    @objc("systemStatusBar") fn bar(c: Class) -> Obj
+    @objc("statusItemWithLength:") fn status_new(b: Obj, length: f64) -> Obj
+    @objc("setVisible:") fn status_visible(s: Obj, on: bool)
+    @objc("setAutosaveName:") fn status_name(s: Obj, name: Option<Obj>)
+    @objc("setMenu:") fn status_menu(s: Obj, m: Option<Obj>)
+    @objc("button") fn status_button(s: Obj) -> Option<Obj>
+    @objc("setTitle:") fn set_title(o: Obj, text: Obj)
+    @objc("title") fn title(o: Obj) -> Option<Obj>
+    @objc("setFont:") fn set_font(b: Obj, font: Obj)
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digits_font(c: Class, size: f64, weight: f64) -> Obj
+    @objc("setAutoenablesItems:") fn menu_auto(m: Obj, on: bool)
+    @objc("addItem:") fn menu_add(m: Obj, i: Obj)
+    @objc("separatorItem") fn separator(c: Class) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn item_init(i: Obj, title: Obj, action: Option<Sel>, key: Obj) -> Obj
+    @objc("setEnabled:") fn set_enabled(i: Obj, on: bool)
+    @objc("timerWithTimeInterval:target:selector:userInfo:repeats:") fn timer(c: Class, seconds: f64, target: Obj, action: Sel, info: Option<Obj>, repeats: bool) -> Obj
+    @objc("setTolerance:") fn timer_tolerance(t: Obj, seconds: f64)
+    @objc("invalidate") fn timer_end(t: Obj)
+    @objc("currentRunLoop") fn current_loop(c: Class) -> Obj
+    @objc("addTimer:forMode:") fn loop_timer(l: Obj, t: Obj, mode: Obj)
+    @objc("performSelector:withObject:") fn send(o: Obj, message: Sel, with: Option<Obj>)
+
+    @c_symbol("NSWorkspaceScreensDidSleepNotification") fn name_screens_slept() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSWorkspaceScreensDidWakeNotification") fn name_screens_woke() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCFRunLoopCommonModes") fn common_modes() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCFRunLoopDefaultMode") fn default_mode() -> std.ffi.Ptr<Obj>
+    @c_symbol("mach_task_self_") fn this_task() -> std.ffi.Ptr<u32>
+
+    @objc_class("NSLocale") fn locale_class() -> Class
+    @objc("currentLocale") fn locale(c: Class) -> Obj
+    @objc("countryCode") fn locale_region(l: Obj) -> Option<Obj>
+    @objc("lowercaseString") fn lowercase(s: Obj) -> Obj
+    @objc("doubleValue") fn number_value(n: Obj) -> f64
+    @objc("objectForKey:") fn dictionary_get(d: Obj, key: Obj) -> Option<Obj>
+    @objc_class("NSImage") fn image_class() -> Class
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(c: Class, name: Obj, about: Option<Obj>) -> Option<Obj>
+    @objc("setImage:") fn set_image(b: Obj, image: Option<Obj>)
+    @objc("setImagePosition:") fn image_position(b: Obj, where: u64)
+    @objc("setToolTip:") fn set_tip(b: Obj, text: Obj)
+    @objc("setTarget:") fn set_target(i: Obj, target: Option<Obj>)
+    @objc("setTag:") fn set_tag(i: Obj, tag: i64)
+    @objc("tag") fn tag(i: Obj) -> i64
+    @objc("setState:") fn set_state(i: Obj, state: i64)
+    @objc("state") fn state(i: Obj) -> i64
+    @objc("setSubmenu:") fn set_submenu(i: Obj, m: Option<Obj>)
+    fn pref_sync(domain: Obj) -> bool = "CFPreferencesAppSynchronize"
+    fn pref_get(key: Obj, domain: Obj) -> Option<Obj> = "CFPreferencesCopyAppValue"
+    fn pref_set(key: Obj, value: Option<Obj>, domain: Obj) = "CFPreferencesSetAppValue"
+    fn home() -> Obj = "NSHomeDirectory"
+    fn cf_type(o: Obj) -> u64 = "CFGetTypeID"
+    fn cf_dictionary_type() -> u64 = "CFDictionaryGetTypeID"
+    fn io_property(service: u32, key: Obj, allocator: Option<Obj>, options: u32) -> Option<Obj> = "IORegistryEntryCreateCFProperty"
+    fn host() -> u32 = "mach_host_self"
+    fn host_numbers(host: u32, kind: i32, @ptr mut out: [u32], mut count: u32) -> i32 = "host_statistics"
+    fn host_numbers64(host: u32, kind: i32, @ptr mut out: [u32], mut count: u32) -> i32 = "host_statistics64"
+    fn clock_seconds(out: Option<std.ffi.MutPtr<i64>>) -> i64 = "time"
+    fn local_time(mut seconds: i64, @ptr mut out: [u64]) -> Option<std.ffi.Ptr<u64>> = "localtime_r"
+    fn time_text(@ptr mut out: [u8], size: u64, format: std.ffi.CStr, @ptr parts: [u64]) -> u64 = "strftime"
+    fn cf_release(o: Obj) = "CFRelease"
+    fn cf_loop() -> Obj = "CFRunLoopGetCurrent"
+    fn loop_add(l: Obj, source: Obj, mode: Obj) = "CFRunLoopAddSource"
+    fn loop_run(mode: Obj, seconds: f64, one: u8) -> i32 = "CFRunLoopRunInMode"
+    fn fd_new(allocator: Option<Obj>, fd: i32, close: u8, code: std.ffi.CFn<fn(Obj, u64, Option<std.ffi.Ptr<u8>>) -> ()>, context: Option<std.ffi.Ptr<u8>>) -> Option<Obj> = "CFFileDescriptorCreate"
+    fn fd_enable(f: Obj, kinds: u64) = "CFFileDescriptorEnableCallBacks"
+    fn fd_source(allocator: Option<Obj>, f: Obj, order: i64) -> Option<Obj> = "CFFileDescriptorCreateRunLoopSource"
+
+    fn io_matching(name: std.ffi.CStr) -> Option<Obj> = "IOServiceMatching"
+    fn io_service(main: u32, matching: Obj) -> u32 = "IOServiceGetMatchingService"
+    fn io_open(service: u32, task: u32, kind: u32, mut port: u32) -> i32 = "IOServiceOpen"
+    fn io_close(port: u32) -> i32 = "IOServiceClose"
+    fn io_release(object: u32) -> i32 = "IOObjectRelease"
+    fn io_call(port: u32, method: u32, mut input: Param, input_size: u64, mut output: Param, mut output_size: u64) -> i32 = "IOConnectCallStructMethod"
+    fn power_watch(context: std.ffi.MutPtr<Power>, mut port: u64, code: std.ffi.CFn<fn(std.ffi.MutPtr<Power>, u32, u32, i64) -> ()>, mut notifier: u32) -> u32 = "IORegisterForSystemPower"
+    fn power_source(port: u64) -> Option<Obj> = "IONotificationPortGetRunLoopSource"
+    fn power_allow(root: u32, id: i64) -> i32 = "IOAllowPowerChange"
+
+    // Exported by IOKit but missing from the SDK's headers.
+    fn hid_client(allocator: Option<Obj>) -> Option<Obj> = "IOHIDEventSystemClientCreate"
+    fn hid_match(client: Obj, matching: Obj) -> i32 = "IOHIDEventSystemClientSetMatching"
+    fn hid_services(client: Obj) -> Option<Obj> = "IOHIDEventSystemClientCopyServices"
+    fn hid_property(service: Obj, key: Obj) -> Option<Obj> = "IOHIDServiceClientCopyProperty"
+    fn hid_event(service: Obj, kind: i64, options: i32, timeout: i64) -> Option<Obj> = "IOHIDServiceClientCopyEvent"
+    fn hid_float(event: Obj, field: i32) -> f64 = "IOHIDEventGetFloatValue"
+
+    fn uptime(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn user() -> u32 = "geteuid"
+    fn sysctl(name: std.ffi.CStr, @ptr mut out: [u8], mut size: u64, new_value: Option<std.ffi.Ptr<u8>>, new_size: u64) -> i32 = "sysctlbyname"
+    fn room(count: u64, size: u64) -> std.ffi.MutPtr<u8> = "calloc"
+    fn free(at: std.ffi.MutPtr<u8>) = "free"
+    fn quit(code: i32) = "exit"
+
+    fn kqueue() -> i32 = "kqueue"
+    fn kevent_add(queue: i32, mut change: KEvent, changes: i32, events: Option<std.ffi.MutPtr<KEvent>>, room: i32, timeout: Option<std.ffi.Ptr<TimeSpec>>) -> i32 = "kevent"
+    fn kevent_get(queue: i32, change: Option<std.ffi.Ptr<KEvent>>, changes: i32, mut event: KEvent, room: i32, mut timeout: TimeSpec) -> i32 = "kevent"
+    fn signal(number: i32, handler: u64) -> u64 = "signal"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+    fn read(fd: i32, @ptr mut out: [u8], size: u64) -> i64 = "read"
+    fn write(fd: i32, @ptr bytes: [u8], size: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn wait_for(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
+    fn own_path(out: std.ffi.MutPtr<u8>, mut size: u32) -> i32 = "_NSGetExecutablePath"
+    fn environment() -> std.ffi.Ptr<u64> = "_NSGetEnviron"
+    fn actions_new(mut a: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_dup(mut a: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn actions_keep(mut a: u64, fd: i32) -> i32 = "posix_spawn_file_actions_addinherit_np"
+    fn actions_free(mut a: u64) -> i32 = "posix_spawn_file_actions_destroy"
+    fn spawn_new(mut a: u64) -> i32 = "posix_spawnattr_init"
+    fn spawn_flags(mut a: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn spawn_free(mut a: u64) -> i32 = "posix_spawnattr_destroy"
+    fn spawn(mut pid: i32, path: std.ffi.MutPtr<u8>, mut actions: u64, mut attributes: u64, @ptr args: [u64], environment: u64) -> i32 = "posix_spawn"
+
+    @c_symbol("fb_wake") fn at_wake() -> std.ffi.CFn<fn(Obj, u64, Option<std.ffi.Ptr<u8>>) -> ()>
+    @c_symbol("fb_power") fn at_power() -> std.ffi.CFn<fn(std.ffi.MutPtr<Power>, u32, u32, i64) -> ()>
+    @c_symbol("fb_message") fn at_message() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+}
+
+/// A retained NSString.
+pub fn string(s: str) -> Obj needs { Mac } {
+    let bytes: [u8] = s
+    // 4 is UTF-8; valid text always converts.
+    Mac.string_init(Mac.alloc(Mac.string_class()), bytes, s.len(), 4) ?? Mac.new(Mac.string_class())
+}
+
+/// Calls `f` with a temporary NSString.
+pub fn with_string<R>(s: str, f: Obj -> R) -> R needs { Mac } {
+    let o = string(s)
+    let r = f(o)
+    Mac.release(o)
+    r
+}
+
+pub fn text(o: Option<Obj>) -> str needs { Mac } { if o is .Some(s) { Mac.string_text(s) ?? "" } else { "" } }
+
+pub fn selector(name: str) -> Sel needs { Mac } {
+    provide { std.mem.Arena } { Mac.sel_register(std.ffi.CStr.from_str(name) ?? std.ffi.cstr_static("none")) }
+}
+
+/// Milliseconds on a clock that never goes back.
+pub fn uptime_ms() -> u64 needs { Mac } { Mac.uptime(8) / 1_000_000 }
+
+pub fn sleep(ms: u64) needs { Mac } { if ms > 0 { let _ = Mac.usleep((ms * 1000).to_u32()) } }
+
+/// Prints a line, even if the terminal is gone.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+@derive(Eq, Show)
+pub struct Problem { pub why: str }
+
+pub fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
+
+/// A whole number of rpm or percent.
+pub fn whole(x: f32) -> str { fixed(x.to_f64(), 0) }

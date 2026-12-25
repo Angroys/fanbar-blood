@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from FanBar (Copyright 2024-2026 Jarin He): Tests/FanBarHelperTests/FakeSMC.swift.
+
+/// An in-memory SMC, for tests and `control --simulate`. Never touches hardware.
+namespace fanbar
+
+/// Ways in which real SMCs are known to misbehave.
+pub struct Quirks {
+    pub rejects_manual: bool = false
+    pub manual_needs_unlock: bool = false
+    pub automatic_needs_lock: bool = false
+    /// Writes to these keys fail with this code.
+    pub fail_writes: Vec<(u32, i32)> = []
+    /// This many reads of fan mode keys fail.
+    pub fail_mode_reads: u64 = 0
+}
+
+pub struct Sim {
+    keys: Vec<(u32, Value)> = []
+    /// Every write that was tried.
+    pub writes: u64 = 0
+    pub quirks: Quirks = Quirks {}
+}
+
+/// A mode key: the last two letters are md or Md, or it is the force mask.
+fn is_mode_key(key: u32) -> bool { (key & 0xffff) == 0x6d64 || (key & 0xffff) == 0x4d64 || key == code("FS! ") }
+
+fn Sim.get(s: Sim, key: u32) -> Option<Value> {
+    for k in s.keys { if k.0 == key { return .Some(k.1) } }
+    .None
+}
+
+pub fn Sim.put(mut s: Sim, key: u32, v: Value) {
+    for i in 0..s.keys.len() { if s.keys[i].0 == key { s.keys[i].1 = v; return } }
+    s.keys.push((key, v))
+}
+
+pub fn Sim.read(mut s: Sim, key: u32) -> Value fails { SmcError } {
+    if s.quirks.fail_mode_reads > 0 && is_mode_key(key) {
+        s.quirks.fail_mode_reads -= 1
+        fail SmcError.Operation(key, -1)
+    }
+    let .Some(v) = s.get(key) else { fail SmcError.Operation(key, KEY_NOT_FOUND) }
+    v
+}
+
+pub fn Sim.write(mut s: Sim, key: u32, v: Value) fails { SmcError } {
+    s.writes += 1
+    for f in s.quirks.fail_writes { if f.0 == key { fail SmcError.Operation(key, f.1) } }
+    let unlocked = if s.get(code("Ftst")) is .Some(t) { t.bytes[0] == 1 } else { false }
+    if is_mode_key(key) && key != code("FS! ") {
+        let refused = if v.bytes[0] == 1 { s.quirks.rejects_manual || (s.quirks.manual_needs_unlock && !unlocked) } else { s.quirks.automatic_needs_lock && unlocked }
+        if refused { fail SmcError.Operation(key, 0x10082) }
+    }
+    s.put(key, v)
+}
+
+fn float(x: f32) -> Value { Value.of("flt ", f32_bytes(x)) }
+
+fn byte(x: u8) -> Value {
+    let one: Vec<u8> = [x]
+    Value.of("ui8 ", one)
+}
+
+/// Big-endian fixed point with two fraction bits, as on Intel.
+fn fpe2(x: f32) -> Value {
+    let n = (x * 4.0).to_u16()
+    let two: Vec<u8> = [(n >> 8).to_u8(), (n & 255).to_u8()]
+    Value.of("fpe2", two)
+}
+
+/// Each fan has its actual, minimum and maximum speed.
+fn with_fans(fans: Vec<(f32, f32, f32)>, intel: bool) -> Sim {
+    let s = Sim {}
+    s.put(code("FNum"), byte(fans.len().to_u8()))
+    for i in 0..fans.len() {
+        let speeds: Vec<(str, f32)> = [("Ac", fans[i].0), ("Tg", 0.0), ("Mn", fans[i].1), ("Mx", fans[i].2)]
+        for x in speeds { s.put(code("F$i${x.0}"), if intel { fpe2(x.1) } else { float(x.1) }) }
+    }
+    s
+}
+
+/// Two fans, `F0md` mode keys, the `Ftst` unlock key and a 62 °C processor.
+pub fn Sim.apple_silicon() -> Sim {
+    let s = with_fans([(1500.0, 1200.0, 6000.0), (1600.0, 1300.0, 6500.0)], false)
+    for k in ["F0md", "F1md", "Ftst"] { s.put(code(k), byte(0)) }
+    s.put(code("Tp01"), float(62.0))
+    s
+}

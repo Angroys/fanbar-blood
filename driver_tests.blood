@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace fanbar
+
+const BAD_COMMAND: i32 = 0x10082
+
+priv fn quick() -> FanDriver { FanDriver { timing: UnlockTiming { settle: 0, deadline: 30, poll: 2 } } }
+priv fn fan(minimum: f32, maximum: f32) -> Fan { Fan { index: 0, minimum, maximum } }
+
+test "speeds stay inside the reported limits" {
+    let f = fan(1200.0, 6000.0)
+    assert clamp_rpm(99999.0, f)? == 6000.0
+    assert clamp_rpm(10.0, f)? == 1200.0
+    assert clamp_rpm(0.0, f)? == 1200.0
+    assert target_rpm(0.5, f)? == 3000.0
+    assert target_rpm(0.0, f)? == 1200.0
+    assert target_rpm(1.0, f)? == 6000.0
+}
+
+test "nonsense requests and limits are refused" {
+    let good = fan(1200.0, 6000.0)
+    let speeds: Vec<f32> = [std.f32.NAN, std.f32.INFINITY, -1.0]
+    for x in speeds { assert (try clamp_rpm(x, good)) is .Err(_) }
+    let shares: Vec<f32> = [std.f32.NAN, std.f32.INFINITY, -0.01, 1.01]
+    for x in shares { assert (try target_rpm(x, good)) is .Err(_) }
+    let limits: Vec<(f32, f32)> = [(6000.0, 1200.0), (std.f32.NAN, 6000.0), (0.0, 0.0), (0.0, std.f32.NAN), (0.0, 50000.0)]
+    for l in limits { assert (try clamp_rpm(3000.0, fan(l.0, l.1))) is .Err(_) }
+}
+
+test "reads both encodings" {
+    provide { Mac, std.Unsafe } {
+        let apple = Smc.simulate(Sim.apple_silicon())
+        assert read_fans(mut apple)?[1].maximum == 6500.0
+        let intel = Smc.simulate(Sim.intel())
+        assert read_fans(mut intel)?[0].actual == 1800.0
+    }
+}
+
+test "a Mac without fans is not an error but cannot be controlled" {
+    provide { Mac, std.Unsafe } {
+        for bare in [true, false] {
+            let smc = Smc.simulate(if bare { Sim {} } else { Sim.fanless() })
+            assert read_fans(mut smc)?.len() == 0
+            let d = quick()
+            assert (try d.set(mut smc, .Fraction(0.5))) is .Err(_)
+            d.restore_automatic(mut smc)?
+            assert smc.sim.writes == 0
+        }
+    }
+}
+
+test "an implausible fan count is refused" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        smc.sim.set_byte("FNum", 9)
+        assert (try read_fans(mut smc)) is .Err(_)
+        let d = quick()
+        assert (try d.set(mut smc, .Rpm(3000.0))) is .Err(_)
+        assert smc.sim.writes == 0
+    }
+}
+
+test "writes are clamped per fan" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = quick()
+        let _ = d.set(mut smc, .Rpm(99999.0))?
+        assert smc.sim.rpm("F0Tg") == 6000.0 && smc.sim.rpm("F1Tg") == 6500.0
+        assert smc.sim.byte_at("F0md") == 1 && smc.sim.byte_at("F1md") == 1
+        assert d.all_manual(mut smc)?
+        let _ = d.set(mut smc, .Rpm(10.0))?
+        assert smc.sim.rpm("F0Tg") == 1200.0 && smc.sim.rpm("F1Tg") == 1300.0
+    }
+}
+
+test "invalid requests write nothing" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = quick()
+        assert (try d.set(mut smc, .Fraction(1.01))) is .Err(_)
+        assert (try d.set(mut smc, .Rpm(std.f32.NAN))) is .Err(_)
+        // One fan with broken limits stops the whole request.
+        smc.sim.set_float("F1Mx", std.f32.NAN)
+        assert (try d.set(mut smc, .Rpm(3000.0))) is .Err(_)
+        assert !d.is_holding() && smc.sim.writes == 0
+    }
+}
+
+test "handing back restores automatic mode" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = quick()
+        let _ = d.set(mut smc, .Rpm(3000.0))?
+        assert d.is_holding()
+        d.restore_automatic(mut smc)?
+        assert smc.sim.byte_at("F0md") == 0 && smc.sim.byte_at("F1md") == 0 && smc.sim.rpm("F0Tg") == 0.0
+        assert !d.is_holding()
+    }
+}
+
+test "control does not start without its watchdog" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = quick()
+        // Nothing can be written to this file number.
+        d.watchdog = .Some(Watchdog { pid: 0, input: -1 })
+        assert (try d.set(mut smc, .Rpm(3000.0))) == .Err(SmcError.WatchdogGone)
+        assert !d.is_holding() && smc.sim.writes == 0
+    }
+}
+
+test "uppercase mode key and force mask work" {
+    provide { Mac, std.Unsafe } {
+        let upper = Smc.simulate(Sim.uppercase_mode())
+        let d = quick()
+        let _ = d.set(mut upper, .Rpm(3000.0))?
+        assert upper.sim.byte_at("F0Md") == 1
+
+        let intel = Smc.simulate(Sim.intel())
+        let e = quick()
+        let _ = e.set(mut intel, .Rpm(1500.0))?
+        assert intel.sim.get(code("F0Tg")) is .Some(t) && t.bytes[0] == 0x17 && t.bytes[1] == 0x70
+        assert intel.sim.get(code("FS! ")) is .Some(m) && m.u16_at_start() == 3
+        e.restore_automatic(mut intel)?
+        assert intel.sim.get(code("FS! ")) is .Some(n) && n.u16_at_start() == 0
+    }
+}
+
+test "the unlock key is used and cleared" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        smc.sim.quirks.manual_needs_unlock = true
+        let d = quick()
+        let _ = d.set(mut smc, .Rpm(3000.0))?
+        assert smc.sim.byte_at("Ftst") == 1 && smc.sim.rpm("F0Tg") == 3000.0
+        d.restore_automatic(mut smc)?
+        assert smc.sim.byte_at("Ftst") == 0 && smc.sim.byte_at("F0md") == 0
+    }
+}
+
+test "an unlock that times out or is interrupted rolls back" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        smc.sim.quirks.rejects_manual = true
+        let d = quick()
+        assert (try d.set(mut smc, .Rpm(3000.0))) == .Err(SmcError.UnlockTimeout(0))
+        assert smc.sim.byte_at("Ftst") == 0
+        let stopped = quick()
+        stopped.wait = .Interrupt
+        assert (try stopped.set(mut smc, .Rpm(3000.0))) == .Err(SmcError.Interrupted)
+        assert smc.sim.byte_at("Ftst") == 0 && !stopped.is_holding()
+    }
+}
+
+test "a partial failure rolls every fan back" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        smc.sim.quirks.fail_writes = [(code("F1Tg"), -5)]
+        let d = quick()
+        assert (try d.set(mut smc, .Fraction(0.5))) == .Err(SmcError.Operation(code("F1Tg"), -5))
+        assert smc.sim.byte_at("F0md") == 0 && smc.sim.byte_at("F1md") == 0 && smc.sim.rpm("F0Tg") == 0.0
+    }
+}
+
+test "a missing mode key refuses control" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.without_mode_key())
+        let d = quick()
+        assert (try d.set(mut smc, .Rpm(3000.0))) == .Err(SmcError.ModeKeyMissing)
+        assert smc.sim.writes == 0
+    }
+}
+
+priv fn manual() -> Smc {
+    let sim = Sim.apple_silicon()
+    for k in ["F0md", "F1md", "Ftst"] { sim.set_byte(k, 1) }
+    sim.set_float("F0Tg", 4000.0)
+    Smc.simulate(sim)
+}
+
+test "restore retries after clearing the unlock key" {
+    provide { Mac, std.Unsafe } {
+        let smc = manual()
+        smc.sim.quirks.automatic_needs_lock = true
+        let d = quick()
+        d.restore_automatic(mut smc)?
+        assert smc.sim.byte_at("F0md") == 0 && smc.sim.rpm("F0Tg") == 0.0
+    }
+}
+
+test "a fan stuck in manual mode is held at its minimum" {
+    provide { Mac, std.Unsafe } {
+        let smc = manual()
+        smc.sim.quirks.fail_writes = [(code("F0md"), BAD_COMMAND)]
+        let d = quick()
+        assert (try d.restore_automatic(mut smc)) == .Err(SmcError.Operation(code("F0md"), BAD_COMMAND))
+        assert smc.sim.rpm("F0Tg") == 1200.0
+        assert smc.sim.byte_at("F1md") == 0 && smc.sim.byte_at("Ftst") == 0
+    }
+}
+
+test "restore accepts fans that macOS already holds" {
+    provide { Mac, std.Unsafe } {
+        let smc = manual()
+        for k in ["F0md", "F1md"] {
+            smc.sim.set_byte(k, 3)
+            smc.sim.quirks.fail_writes.push((code(k), BAD_COMMAND))
+        }
+        let d = quick()
+        d.restore_automatic(mut smc)?
+        assert smc.sim.rpm("F0Tg") == 0.0
+    }
+}
+
+test "restore tries every mode key when the probe fails" {
+    provide { Mac, std.Unsafe } {
+        let smc = manual()
+        // Slow to answer once per candidate key, then fine.
+        smc.sim.quirks.fail_mode_reads = 3
+        let d = quick()
+        // The failed probe is still reported.
+        assert (try d.restore_automatic(mut smc)) is .Err(_)
+        assert smc.sim.byte_at("F0md") == 0 && smc.sim.byte_at("F1md") == 0
+    }
+}

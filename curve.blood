@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from FanBar (Copyright 2024-2026 Jarin He): Sources/FanBar/TemperatureFanCurve.swift.
+
+/// Temperature to cooling curves: interpolation, limits, hysteresis and rate limiting.
+/// Nothing here touches hardware.
+namespace fanbar
+
+const MIN_POINTS: u64 = 2
+const MAX_POINTS: u64 = 8
+const MIN_CELSIUS: f64 = 30.0
+const MAX_CELSIUS: f64 = 100.0
+const MAX_HYSTERESIS: f64 = 5.0
+const MIN_STEP: f32 = 0.02
+const MAX_STEP: f32 = 0.20
+/// Smallest change worth another SMC write.
+const DEADBAND: f32 = 0.02
+/// Absorbs f32 rounding, so a step of exactly 0.02 is never lost in the deadband.
+const ROUNDING: f32 = 0.00001
+
+pub fn limit<T: Ord + Copy>(x: T, low: T, high: T) -> T { if x < low { low } else if x > high { high } else { x } }
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub celsius: f64
+    /// Share of the fan's reported maximum speed, 0 to 1.
+    pub fraction: f32
+}
+
+/// A curve whose points are always sorted, distinct and within the limits above.
+@derive(Eq, Show)
+pub struct Curve {
+    points: Vec<Point>
+    /// Extra degrees the Mac must cool by before the fans slow down.
+    hysteresis: f64
+    /// Largest change per update.
+    max_step: f32
+}
+
+pub fn preset(name: str) -> Option<Curve> {
+    let points: Vec<(f64, f32)> = []
+    if name == "silent" { points = [(45.0, 0.0), (58.0, 0.20), (72.0, 0.35), (85.0, 0.50), (95.0, 0.65)] }
+    else if name == "balanced" { points = [(41.0, 0.0), (50.0, 0.30), (65.0, 0.50), (78.0, 0.70), (88.0, 0.85)] }
+    else if name == "performance" { points = [(40.0, 0.0), (50.0, 0.40), (62.0, 0.60), (75.0, 0.80), (88.0, 0.95)] }
+    else if name == "extreme" { points = [(38.0, 0.0), (48.0, 0.45), (60.0, 0.70), (72.0, 0.90), (82.0, 1.0)] }
+    else { return .None }
+    let out: Vec<Point> = []
+    for p in points { out.push(Point { celsius: p.0, fraction: p.1 }) }
+    .Some(Curve.new(out))
+}
+
+/// Coldest first. Of points that share a temperature, the faster one belongs higher up.
+fn order(a: Point, b: Point) -> std.Ordering {
+    if a.celsius < b.celsius { .Less }
+    else if a.celsius > b.celsius { .Greater }
+    else if a.fraction < b.fraction { .Less }
+    else if a.fraction > b.fraction { .Greater }
+    else { .Equal }
+}
+
+pub fn Curve.new(points: Vec<Point>) -> Curve { Curve.with_tuning(points, 2.0, 0.05) }
+
+pub fn Curve.with_tuning(given: Vec<Point>, hysteresis: f64, max_step: f32) -> Curve {
+    let points: Vec<Point> = []
+    for p in given {
+        if !p.celsius.is_finite() || !p.fraction.is_finite() { continue }
+        points.push(Point { celsius: limit(p.celsius.round(), MIN_CELSIUS, MAX_CELSIUS), fraction: limit(p.fraction, 0.0, 1.0) })
+    }
+    points.sort_by { a, b => order(a, b) }
+    if points.len() == 0 { if preset("balanced") is .Some(c) { points = c.points.clone() } }
+    while points.len() < MIN_POINTS {
+        let last = points[points.len() - 1]
+        points.push(Point { celsius: limit(last.celsius + 5.0, MIN_CELSIUS, MAX_CELSIUS), fraction: limit(last.fraction + 0.1, 0.0, 1.0) })
+    }
+    while points.len() > MAX_POINTS { let _ = try points.pop() }
+    // Spread points that share a temperature, first upwards, then back from the top.
+    for i in 1..points.len() {
+        if points[i].celsius <= points[i - 1].celsius { points[i].celsius = limit(points[i - 1].celsius + 1.0, MIN_CELSIUS, MAX_CELSIUS) }
+    }
+    for back in 1..points.len() {
+        let i = points.len() - 1 - back
+        if points[i].celsius >= points[i + 1].celsius { points[i].celsius = limit(points[i + 1].celsius - 1.0, MIN_CELSIUS, MAX_CELSIUS) }
+    }
+    Curve { points, hysteresis: limit(hysteresis.round(), 0.0, MAX_HYSTERESIS), max_step: limit(max_step, MIN_STEP, MAX_STEP) }
+}
+
+/// Parses `45:0,60:30,85:100`: degrees Celsius and percent of maximum speed.
+pub fn Curve.parse(text: str) -> Curve fails { Problem } {
+    let points: Vec<Point> = []
+    for pair in std.text.split(text, ",") {
+        let .Some(p) = parse_point(pair) else { fail Problem { why: "a curve looks like 45:0,60:30,85:100 (30-100 °C : 0-100 %)" } }
+        points.push(p)
+    }
+    if points.len() < MIN_POINTS || points.len() > MAX_POINTS { fail Problem { why: "a curve needs $MIN_POINTS to $MAX_POINTS points" } }
+    // A curve that slows the fans as the Mac heats up is always a typing mistake.
+    let sorted = points.clone()
+    sorted.sort_by { a, b => order(a, b) }
+    for i in 1..sorted.len() {
+        if sorted[i].fraction < sorted[i - 1].fraction { fail Problem { why: "the fan speed must not fall as the temperature rises" } }
+    }
+    Curve.new(points)
+}
+
+fn parse_point(text: str) -> Option<Point> {
+    let parts = std.text.split(text, ":")
+    if parts.len() != 2 { return .None }
+    let celsius: Option<f64> = try std.num.parse_f64(std.text.trim(parts[0]))
+    let percent: Option<f64> = try std.num.parse_f64(std.text.trim(parts[1]))
+    let .Some(c) = celsius else { return .None }
+    let .Some(p) = percent else { return .None }
+    // Both are false for NaN.
+    if c >= MIN_CELSIUS && c <= MAX_CELSIUS && p >= 0.0 && p <= 100.0 { .Some(Point { celsius: c, fraction: p.to_f32() / 100.0 }) } else { .None }
+}
+
+/// Monotone cubic interpolation, flat beyond the first and last point.
+pub fn Curve.fraction_at(c: Curve, celsius: f64) -> f32 {
+    let n = c.points.len()
+    let first = c.points[0]
+    let last = c.points[n - 1]
+    if celsius <= first.celsius { return first.fraction }
+    // An unreadable temperature gets the hottest point's speed too.
+    if celsius.is_nan() || celsius >= last.celsius { return last.fraction }
+    let m = c.slopes()
+    let i: u64 = 0
+    while i + 2 < n && celsius > c.points[i + 1].celsius { i += 1 }
+    let a = c.points[i]
+    let b = c.points[i + 1]
+    let h = b.celsius - a.celsius
+    if h <= 0.0 { return b.fraction }
+    let t = (celsius - a.celsius) / h
+    let t2 = t * t
+    let t3 = t2 * t
+    let value = (2.0 * t3 - 3.0 * t2 + 1.0) * a.fraction.to_f64() + (t3 - 2.0 * t2 + t) * h * m[i] + (3.0 * t2 - 2.0 * t3) * b.fraction.to_f64() + (t3 - t2) * h * m[i + 1]
+    limit(value, 0.0, 1.0).to_f32()
+}
+
+/// Fritsch-Carlson tangents, which keep the curve from overshooting its points.
+fn Curve.slopes(c: Curve) -> Vec<f64> {
+    let delta: Vec<f64> = []
+    for i in 1..c.points.len() {
+        let h = c.points[i].celsius - c.points[i - 1].celsius
+        delta.push(if h > 0.0 { (c.points[i].fraction - c.points[i - 1].fraction).to_f64() / h } else { 0.0 })
+    }
+    let m: Vec<f64> = [delta[0]]
+    for i in 1..delta.len() { m.push(if delta[i - 1] * delta[i] <= 0.0 { 0.0 } else { (delta[i - 1] + delta[i]) / 2.0 }) }
+    m.push(delta[delta.len() - 1])
+    for i in 0..delta.len() {
+        let d = delta[i]
+        if d.abs() < 1.0e-12 {
+            m[i] = 0.0
+            m[i + 1] = 0.0
+            continue
+        }
+        let a = m[i] / d
+        let b = m[i + 1] / d
+        let s = a * a + b * b
+        if s > 9.0 {
+            let t = 3.0 / s.sqrt()
+            m[i] = t * a * d
+            m[i + 1] = t * b * d
+        }
+    }
+    m
+}
+
+/// The next speed, given the last one that was applied. Without one, the curve's value.
+pub fn Curve.next_fraction(c: Curve, celsius: f64, previous: Option<f32>) -> f32 {
+    let normal = c.fraction_at(celsius)
+    let .Some(p) = previous else { return normal }
+    let wanted = normal
+    if normal < p {
+        wanted = c.fraction_at(celsius + c.hysteresis)
+        if wanted > p { wanted = p }
+    }
+    let stepped = limit(wanted, p - c.max_step, p + c.max_step)
+    if (wanted - stepped).abs() <= ROUNDING { wanted } else { stepped }
+}
+
+/// Whether a target differs enough to be written. Reaching the curve's lowest or
+/// highest speed always counts.
+pub fn Curve.should_apply(c: Curve, target: f32, previous: Option<f32>) -> bool {
+    let .Some(p) = previous else { return true }
+    let floor = c.points[0].fraction
+    let ceiling = floor
+    for x in c.points {
+        if x.fraction < floor { floor = x.fraction }
+        if x.fraction > ceiling { ceiling = x.fraction }
+    }
+    target != p && ((target <= floor && p > floor) || (target >= ceiling && p < ceiling) || (target - p).abs() >= DEADBAND - ROUNDING)
+}

@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Derived from FanBar (https://github.com/helson-lin/FanBar), Copyright 2024-2026 Jarin He.
+
+/// Menu bar temperature and fan monitor, with a guarded command line fan controller.
+namespace fanbar
+
+const USAGE: str = """
+  (no command)              Show the menu bar item (read only)
+  sensors                   Print every sensor that is used, unfiltered
+  curve PLAN                Print the speeds a curve gives
+  control PLAN              Control the fans until Ctrl-C (see below)
+  restore                   Hand the fans back to macOS
+  self-test                 Stop simulated runs with signals and check the hand-back
+  smoke [SECONDS]           Test the menu bar item without showing it
+
+PLAN is one of
+  --preset silent|balanced|performance|extreme
+  --curve 45:0,60:30,85:100  degrees Celsius : percent of maximum speed
+  --rpm N                    fixed speed (control only)
+
+control and restore change hardware settings and can damage a Mac. They refuse to run
+without --enable-fan-writes and root. With --simulate they use a made-up SMC instead.
+
+"""
+
+struct Options {
+    command: str = ""
+    /// For `smoke` only.
+    seconds: u64 = 3
+    plan: Option<Plan> = .None
+    enable_fan_writes: bool = false
+    simulate: bool = false
+}
+
+fn next_value(args: Vec<str>, i: u64) -> str fails { Problem } {
+    if i + 1 >= args.len() { fail Problem { why: "${args[i]} needs a value" } }
+    args[i + 1].clone()
+}
+
+fn parse(args: Vec<str>) -> Options fails { Problem } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        let plan: Option<Plan> = .None
+        if a == "--enable-fan-writes" { o.enable_fan_writes = true }
+        else if a == "--simulate" { o.simulate = true }
+        else if a == "--preset" {
+            let name = next_value(args, i)?
+            let .Some(c) = preset(name) else { fail Problem { why: "unknown preset $name" } }
+            plan = .Some(.Follow(c))
+        }
+        else if a == "--curve" { plan = .Some(.Follow(Curve.parse(next_value(args, i)?)?)) }
+        else if a == "--rpm" {
+            let n: Option<f64> = try std.num.parse_f64(next_value(args, i)?)
+            let rpm = (n ?? 0.0).to_f32()
+            if !rpm.is_finite() || !(rpm > 0.0) { fail Problem { why: "--rpm needs a positive number" } }
+            plan = .Some(.Fixed(rpm))
+        }
+        else if !std.text.starts_with(a, "-") && o.command == "" && a.len() > 0 { o.command = a.clone() }
+        else if o.command == "smoke" {
+            let n: Option<u64> = try std.num.parse_u64(a)
+            let .Some(s) = n else { fail Problem { why: "unexpected argument $a" } }
+            o.seconds = std.num.min(s, 3600)
+        }
+        else { fail Problem { why: "unexpected argument $a" } }
+        if plan is .Some(_) {
+            if o.plan is .Some(_) { fail Problem { why: "give only one of --preset, --curve and --rpm" } }
+            o.plan = move plan
+            i += 1
+        }
+        i += 1
+    }
+    let controls = o.command == "control" || o.command == "restore" || o.command == "watchdog"
+    if (o.enable_fan_writes || o.simulate) && !controls { fail Problem { why: "--enable-fan-writes and --simulate belong to control and restore" } }
+    if o.enable_fan_writes && o.simulate { fail Problem { why: "--enable-fan-writes and --simulate exclude each other" } }
+    o
+}
+
+fn right(s: str, width: u64) -> str { if s.len() < width { "${std.text.repeat(" ", width - s.len())}$s" } else { s.clone() } }
+
+fn curve_text(c: Curve, fans: Vec<Fan>) -> str fails { Problem } {
+    let out = ""
+    for step in 6..21 {
+        let celsius = step * 5
+        let fraction = c.fraction_at(celsius.to_f64())
+        out.push("${right("$celsius", 3)} °C ${right(whole(fraction * 100.0), 4)} %")
+        for f in fans {
+            match try target_rpm(fraction, f) {
+                .Ok(rpm) => out.push("  fan ${f.index + 1}: ${whole(rpm)} rpm")
+                .Err(e) => fail Problem { why: e.text() }
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn open_smc() -> Smc needs { Mac, std.Unsafe } fails { Problem } {
+    match try Smc.open() { .Ok(s) => s, .Err(e) => fail Problem { why: e.text() } }
+}
+
+/// The only place that opens an SMC for writing.
+fn writable_smc(simulate: bool, enable_fan_writes: bool) -> Smc needs { Mac, std.Unsafe } fails { Problem } {
+    if simulate { return Smc.simulate(Sim.apple_silicon()) }
+    let .Some(consent) = Consent.from_flag(enable_fan_writes) else {
+        fail Problem { why: "this changes hardware settings and can damage the Mac. Pass --enable-fan-writes to allow it, or --simulate to try it safely" }
+    }
+    if Mac.user() != 0 { fail Problem { why: "fan control needs root" } }
+    match try Smc.open_writable(consent) { .Ok(s) => s, .Err(e) => fail Problem { why: e.text() } }
+}
+
+fn run(move o: Options) -> str needs { Mac, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let command = o.command
+    if o.plan is .Some(_) && command != "control" && command != "curve" { fail Problem { why: "${if command == "" { "menubar" } else { command }} does not take a plan" } }
+    if command == "" || command == "menubar" {
+        run_menubar(open_smc()?, .None)?
+        return ""
+    }
+    if command == "smoke" {
+        run_menubar(open_smc()?, .Some(o.seconds))?
+        return ""
+    }
+    if command == "sensors" {
+        let smc = open_smc()?
+        let reader = SensorReader {}
+        let out = ""
+        for s in reader.details(mut smc) { out.push("${right(fixed(s.1, 2), 7)} °C  ${s.0}\n") }
+        return out
+    }
+    if command == "curve" {
+        if o.plan is .Some(p) && p is .Follow(c) {
+            let fans: Vec<Fan> = []
+            if (try open_smc()) is .Ok(opened) {
+                let smc = Smc.from_port(opened.port)
+                if (try read_fans(mut smc)) is .Ok(f) { fans = f.clone() }
+            }
+            return curve_text(c, fans)?
+        }
+        fail Problem { why: "curve needs --preset or --curve" }
+    }
+    if command == "control" {
+        let smc = writable_smc(o.simulate, o.enable_fan_writes)?
+        let simulate = o.simulate
+        let .Some(plan) = o.plan else { fail Problem { why: "control needs --preset, --curve or --rpm" } }
+        run_control(mut smc, simulate, plan)?
+        return ""
+    }
+    if command == "restore" {
+        let smc = writable_smc(o.simulate, o.enable_fan_writes)?
+        let d = FanDriver {}
+        if (try d.restore_automatic(mut smc)) is .Err(e) { fail Problem { why: e.text() } }
+        return "fans handed back to macOS\n"
+    }
+    if command == "watchdog" {
+        let smc = writable_smc(o.simulate, o.enable_fan_writes)?
+        run_watchdog(mut smc)?
+        return ""
+    }
+    if command == "self-test" { return self_test()? }
+    fail Problem { why: "unknown command $command" }
+}
+
+/// The commands of FanBar's own tool. These only read.
+fn run_tool(v: Invocation) -> (str, bool) needs { Mac, std.Unsafe } fails { Problem } {
+    if v.ask == .Help { return ("$TOOL_USAGE$USAGE", true) }
+    if v.ask == .Version { return ("fanbar-blood $VERSION\n", true) }
+    let smc = open_smc()?
+    let fans: Vec<Fan> = []
+    match try read_fans(mut smc) { .Ok(f) => fans = f.clone(), .Err(e) => fail Problem { why: e.text() } }
+    let reader = SensorReader {}
+    let t = reader.read(mut smc)
+    // FanBar reports the average here; its menu bar shows the hottest core.
+    answer(v, t, fans, load_settings(DOMAIN).fahrenheit)
+}
+
+/// The exit codes of FanBar's tool: 1 for a refused or failed command, 2 for a wrong one.
+fn start(args: Vec<str>) -> u8 needs { Mac, std.Unsafe, std.sys.Stdio, std.sys.Fs } {
+    match try parse_tool(args) {
+        .Err(e) => { std.sys.Stdio.eprintln("fanbar-blood: ${e.why}\n\n$TOOL_USAGE$USAGE"); 2 }
+        .Ok(.Some(v)) => match try run_tool(v) {
+            .Ok((out, ok)) => {
+                if ok || v.json { let _ = try std.sys.Stdio.write_out(out) } else { std.sys.Stdio.eprintln("fanbar-blood: $out") }
+                if ok { 0 } else { 1 }
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("fanbar-blood: ${e.why}"); 1 }
+        }
+        .Ok(.None) => match try parse(args) {
+            .Err(e) => { std.sys.Stdio.eprintln("fanbar-blood: ${e.why}\n\n$TOOL_USAGE$USAGE"); 2 }
+            .Ok(o) => match try run(move o) {
+                .Ok(out) => { let _ = try std.sys.Stdio.write_out(out); 0 }
+                .Err(e) => { std.sys.Stdio.eprintln("fanbar-blood: ${e.why}"); 1 }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Mac, std.Unsafe } {
+        let args: Vec<str> = []
+        for a in std.os.args() { args.push(a.clone()) }
+        let pool = Mac.pool_push()
+        let code = start(args)
+        Mac.pool_pop(pool)
+        code
+    }
+}
+
+priv fn words(line: str) -> Vec<str> { std.text.split(line, " ") }
+
+test "writes need the explicit flag" {
+    provide { Mac, std.Unsafe } {
+        for line in ["control --preset silent", "restore", "watchdog"] {
+            let o = parse(words(line))?
+            let r = try writable_smc(o.simulate, o.enable_fan_writes)
+            assert r is .Err(e) && std.text.contains(e.why, "--enable-fan-writes")
+        }
+    }
+}
+
+test "writes need root" {
+    provide { Mac, std.Unsafe } {
+        // Never go further as root: the next step would open the real SMC for writing.
+        assert Mac.user() != 0
+        let r = try writable_smc(false, true)
+        assert r is .Err(e) && e.why == "fan control needs root"
+    }
+}
+
+test "rejects bad arguments" {
+    let bad: Vec<str> = ["sensors --enable-fan-writes", "control --enable-fan-writes --simulate --rpm 1", "control --rpm 0", "control --rpm NaN", "control --rpm", "control --preset nope", "control --rpm 1 --preset silent", "sensors extra"]
+    for line in bad { assert (try parse(words(line))) is .Err(_) }
+}
