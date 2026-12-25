@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from FanBar (Copyright 2024-2026 Jarin He): Sources/FanBarHelper/SMCFanDriver.swift.
+// The mode probing, Float32 encoding and Ftst unlock sequence come from the MIT-licensed
+// macos-smc-fan by Alexander Goodkind; see THIRD_PARTY_NOTICES.md.
+
+/// Fan reading and fan control, independent of real hardware.
+namespace fanbar
+
+@derive(Copy, Eq, Show)
+pub struct Fan {
+    pub index: u64
+    pub actual: f32 = 0.0
+    pub minimum: f32
+    pub maximum: f32
+}
+
+/// How a Mac switches a fan between macOS and manual control.
+@derive(Copy, Eq, Show)
+pub enum ModeControl {
+    /// One byte per fan: `F0md` on newer Apple silicon.
+    Lowercase
+    /// `F0Md` elsewhere.
+    Uppercase
+    /// Older Intel Macs: bit N of `FS! ` forces fan N to manual.
+    ForceMask
+}
+
+const EVERY_MODE: [ModeControl; 3] = [.Lowercase, .Uppercase, .ForceMask]
+/// The highest speed that both encodings can hold.
+const LARGEST_RPM: f32 = 16383.0
+
+fn fan_key(fan: u64, name: str) -> u32 { code("F$fan$name") }
+
+fn ModeControl.key(m: ModeControl, fan: u64) -> u32 {
+    match m {
+        .Lowercase => fan_key(fan, "md")
+        .Uppercase => fan_key(fan, "Md")
+        .ForceMask => code("FS! ")
+    }
+}
+
+fn decode_rpm(key: u32, v: Value) -> f32 fails { SmcError } {
+    let rpm: f32 = -1.0
+    if v.size == 4 { rpm = v.f32_at_start() }
+    if v.size == 2 { rpm = v.u16_at_start().to_f32() / 4.0 }
+    // False for NaN too.
+    if rpm >= 0.0 && rpm <= 100000.0 { rpm } else { fail SmcError.InvalidValue(code_name(key)) }
+}
+
+fn read_rpm(mut smc: Smc, key: u32) -> f32 needs { Mac, std.Unsafe } fails { SmcError } { decode_rpm(key, smc.read(key)?)? }
+
+/// 0 on a Mac without fans, whether its SMC says so or lacks the key.
+pub fn fan_count(mut smc: Smc) -> u64 needs { Mac, std.Unsafe } fails { SmcError } {
+    match try smc.read(code("FNum")) {
+        .Ok(v) => if v.size > 0 && v.bytes[0] <= 8 { v.bytes[0].to_u64() } else { fail SmcError.InvalidValue("FNum") }
+        .Err(e) => if e.is_key_not_found() { 0 } else { fail e }
+    }
+}
+
+pub fn read_actual(mut smc: Smc, fan: u64) -> f32 needs { Mac, std.Unsafe } fails { SmcError } { read_rpm(mut smc, fan_key(fan, "Ac"))? }
+
+pub fn read_fans(mut smc: Smc) -> Vec<Fan> needs { Mac, std.Unsafe } fails { SmcError } {
+    let fans: Vec<Fan> = []
+    for index in 0..fan_count(mut smc)? {
+        let actual = read_actual(mut smc, index)?
+        let minimum = read_rpm(mut smc, fan_key(index, "Mn"))?
+        let maximum = read_rpm(mut smc, fan_key(index, "Mx"))?
+        fans.push(Fan { index, actual, minimum, maximum })
+    }
+    fans
+}
+
+/// Brings any requested speed inside the limits the SMC reports for this fan. Refuses
+/// when the request or the limits make no sense.
+pub fn clamp_rpm(requested: f32, fan: Fan) -> f32 fails { SmcError } {
+    // Every comparison is false for NaN.
+    let sane = fan.minimum >= 0.0 && fan.maximum > 0.0 && fan.minimum <= fan.maximum && fan.maximum <= LARGEST_RPM
+    if !requested.is_finite() || !(requested >= 0.0) || !sane { fail SmcError.InvalidValue("the speed of fan ${fan.index + 1}") }
+    limit(requested.round(), fan.minimum, fan.maximum)
+}
+
+/// A share of the fan's maximum, inside its limits. The original stops the fan at 0 %;
+/// this port keeps it at its minimum instead.
+pub fn target_rpm(fraction: f32, fan: Fan) -> f32 fails { SmcError } {
+    if !(fraction >= 0.0 && fraction <= 1.0) { fail SmcError.InvalidValue("the cooling fraction") }
+    clamp_rpm(fan.maximum * fraction, fan)?
+}
+
+/// How long to wait for `Ftst` to unlock a fan's mode key, in milliseconds.
+@derive(Copy)
+pub struct UnlockTiming { pub settle: u64 = 500, pub deadline: u64 = 30_000, pub poll: u64 = 100 }
+
+/// How to wait between tries.
+@derive(Copy)
+pub enum Wait {
+    Sleep
+    /// Control must stop now, for tests.
+    Interrupt
+    /// Until a signal, or until the Mac is about to sleep.
+    Until(Stop)
+}
+
+/// Waits, and returns true if control must stop now.
+fn Wait.pause(w: Wait, ms: u64) -> bool needs { Mac, std.Unsafe } {
+    match w {
+        .Sleep => { sleep(ms); false }
+        .Interrupt => true
+        .Until(stop) => stop.wait(ms) || stop.is_asleep()
+    }
+}
+
+pub enum Request { Rpm(f32), Fraction(f32) }
+
+/// Takes fans over and hands them back. Blood runs no code when a value goes out of scope or the
+/// program crashes, so `run_control` hands back on every path, and the watchdog covers a crash.
+pub struct FanDriver {
+    timing: UnlockTiming = UnlockTiming {}
+    wait: Wait = .Sleep
+    /// Kept once found. A failed probe runs again on the next request.
+    mode: Option<ModeControl> = .None
+    /// Set before the first write that takes control, cleared after a clean hand-back.
+    holding: bool = false
+    /// Told when `holding` changes.
+    watchdog: Option<Watchdog> = .None
+}
+
+pub fn FanDriver.is_holding(d: FanDriver) -> bool { d.holding }
+
+fn FanDriver.set_holding(mut d: FanDriver, holding: bool) needs { Mac } fails { SmcError } {
+    if d.holding == holding { return }
+    let told = if d.watchdog is .Some(w) { w.tell(holding) } else { true }
+    // Without its watchdog, control must not start. Handing back works without one.
+    if holding && !told { fail SmcError.WatchdogGone }
+    d.holding = holding
+}
+
+/// `.None` only when the SMC said that every mode key is missing. Any other failure is
+/// an error, so one slow answer is never taken for a permanent limit.
+fn FanDriver.mode_control(mut d: FanDriver, mut smc: Smc) -> Option<ModeControl> needs { Mac, std.Unsafe } fails { SmcError } {
+    if d.mode is .Some(_) { return d.mode }
+    let unanswered: Option<SmcError> = .None
+    for m in EVERY_MODE {
+        match try smc.read(m.key(0)) {
+            .Ok(_) => { d.mode = .Some(m); return d.mode }
+            .Err(e) => if !e.is_key_not_found() && unanswered is .None { unanswered = .Some(e) }
+        }
+    }
+    if unanswered is .Some(e) { fail e.clone() }
+    .None
+}
+
+fn has_force_test(mut smc: Smc) -> bool needs { Mac, std.Unsafe } { (try smc.read(code("Ftst"))) is .Ok(_) }
+
+/// Whether every fan is still under manual control.
+pub fn FanDriver.all_manual(mut d: FanDriver, mut smc: Smc) -> bool needs { Mac, std.Unsafe } fails { SmcError } {
+    let .Some(m) = d.mode_control(mut smc)? else { return false }
+    for fan in 0..fan_count(mut smc)? {
+        let manual = if m == .ForceMask { (force_mask(mut smc)? & (1u16 << fan.to_u16())) != 0 } else {
+            let v = smc.read(m.key(fan))?
+            v.size > 0 && v.bytes[0] == 1
+        }
+        if !manual { return false }
+    }
+    true
+}
+
+pub fn FanDriver.set(mut d: FanDriver, mut smc: Smc, r: Request) -> Vec<(Fan, f32)> needs { Mac, std.Unsafe } fails { SmcError } {
+    // Work out and check every target before the first write.
+    let targets: Vec<(Fan, f32)> = []
+    for fan in read_fans(mut smc)? {
+        let rpm = match r { .Rpm(x) => clamp_rpm(x, fan)?, .Fraction(x) => target_rpm(x, fan)? }
+        targets.push((fan, rpm))
+    }
+    if targets.len() == 0 { fail SmcError.InvalidValue("FNum") }
+    let .Some(m) = d.mode_control(mut smc)? else { fail SmcError.ModeKeyMissing }
+    d.set_holding(true)?
+    if (try d.take(mut smc, m, targets)) is .Err(e) {
+        // Never leave some fans manual and others not. If this fails, `holding` stays
+        // set and the hand-back is tried again later.
+        let _ = try d.restore_automatic(mut smc)
+        fail e.clone()
+    }
+    targets
+}
+
+fn FanDriver.take(mut d: FanDriver, mut smc: Smc, m: ModeControl, targets: Vec<(Fan, f32)>) needs { Mac, std.Unsafe } fails { SmcError } {
+    for t in targets {
+        d.enable_manual(mut smc, m, t.0.index)?
+        write_rpm(mut smc, fan_key(t.0.index, "Tg"), t.1)?
+    }
+}
+
+fn FanDriver.enable_manual(d: FanDriver, mut smc: Smc, m: ModeControl, fan: u64) needs { Mac, std.Unsafe } fails { SmcError } {
+    let key = m.key(fan)
+    if m == .ForceMask { return write_u16(mut smc, key, force_mask(mut smc)? | (1u16 << fan.to_u16()))? }
+    let .Err(refused) = (try write_byte(mut smc, key, 1)) else { return }
+    if !has_force_test(mut smc) { fail refused }
+    write_byte(mut smc, code("Ftst"), 1)?
+    if d.wait.pause(d.timing.settle) { fail SmcError.Interrupted }
+    let deadline = uptime_ms() + d.timing.deadline
+    while uptime_ms() < deadline {
+        if (try write_byte(mut smc, key, 1)) is .Ok(_) { return }
+        if d.wait.pause(d.timing.poll) { fail SmcError.Interrupted }
+    }
+    fail SmcError.UnlockTimeout(fan)
+}
+
+/// Keeps the first error.
+fn note(mut first: Option<SmcError>, result: Result<(), SmcError>) {
+    if first is .None && result is .Err(e) { first = .Some(e.clone()) }
+}
+
+/// Hands every fan back to macOS. Carries on past failures and reports the first.
+pub fn FanDriver.restore_automatic(mut d: FanDriver, mut smc: Smc) needs { Mac, std.Unsafe } fails { SmcError } {
+    let count = fan_count(mut smc)?
+    if count == 0 { return d.set_holding(false)? }
+    let first: Option<SmcError> = .None
+
+    // When the probe fails, try every key the mode could live in. The ones this Mac
+    // lacks fail harmlessly and are not reported.
+    let modes: Vec<ModeControl> = []
+    let guessed = false
+    match try d.mode_control(mut smc) {
+        .Ok(m) => if m is .Some(m) { modes.push(m) }
+        .Err(e) => {
+            first = .Some(e.clone())
+            for m in EVERY_MODE { modes.push(m) }
+            guessed = true
+        }
+    }
+
+    // Fans that refuse automatic mode keep their target until Ftst is cleared.
+    let refused: Vec<(u64, SmcError)> = []
+    let uses_mask = false
+    for fan in 0..count {
+        let refusal: Option<SmcError> = .None
+        for m in modes {
+            if m == .ForceMask { uses_mask = true; continue }
+            if (try write_byte(mut smc, m.key(fan), 0)) is .Err(e) { refusal = .Some(e.clone()) }
+        }
+        if refusal is .Some(e) && !guessed { refused.push((fan, e.clone())) } else {
+            note(mut first, try write_rpm(mut smc, fan_key(fan, "Tg"), 0.0))
+        }
+    }
+    if uses_mask {
+        let result = try write_u16(mut smc, code("FS! "), 0)
+        if !guessed { note(mut first, result) }
+    }
+    if has_force_test(mut smc) { note(mut first, try write_byte(mut smc, code("Ftst"), 0)) }
+    if refused.len() > 0 { note(mut first, try d.hand_back_refused(mut smc, refused, modes[0])) }
+    if first is .Some(e) { fail e.clone() }
+    d.set_holding(false)?
+}
+
+/// Some SMCs refuse automatic mode while `Ftst` is set. Once it is cleared, macOS may
+/// already hold the fan (mode 0 or 3) or the write goes through. A fan that still
+/// refuses is held at its minimum, never at 0, which would keep it stopped however
+/// hot the Mac gets.
+fn FanDriver.hand_back_refused(d: FanDriver, mut smc: Smc, refused: Vec<(u64, SmcError)>, m: ModeControl) needs { Mac, std.Unsafe } fails { SmcError } {
+    sleep(d.timing.settle)
+    let first: Option<SmcError> = .None
+    for r in refused {
+        let key = m.key(r.0)
+        let target = fan_key(r.0, "Tg")
+        let automatic = if (try smc.read(key)) is .Ok(v) { v.size > 0 && (v.bytes[0] == 0 || v.bytes[0] == 3) } else { false }
+        if automatic || (try write_byte(mut smc, key, 0)) is .Ok(_) {
+            let _ = try write_rpm(mut smc, target, 0.0)
+            continue
+        }
+        if (try read_rpm(mut smc, fan_key(r.0, "Mn"))) is .Ok(minimum) { let _ = try write_rpm(mut smc, target, minimum) }
+        if first is .None { first = .Some(r.1.clone()) }
+    }
+    if first is .Some(e) { fail e.clone() }
+}
+
+fn force_mask(mut smc: Smc) -> u16 needs { Mac, std.Unsafe } fails { SmcError } {
+    let v = smc.read(code("FS! "))?
+    if v.size == 0 { 0 } else if v.size == 1 { v.bytes[0].to_u16() } else { v.u16_at_start() }
+}
+
+fn write_rpm(mut smc: Smc, key: u32, rpm: f32) needs { Mac, std.Unsafe } fails { SmcError } {
+    if !(rpm >= 0.0 && rpm <= LARGEST_RPM) { fail SmcError.InvalidValue(code_name(key)) }
+    let current = smc.read(key)?
+    if current.size == 4 { return smc.write(key, current.with(f32_bytes(rpm)))? }
+    if current.size == 2 { return write_u16(mut smc, key, (rpm * 4.0).to_u16())? }
+    fail SmcError.InvalidValue(code_name(key))
+}
+
+fn write_u16(mut smc: Smc, key: u32, n: u16) needs { Mac, std.Unsafe } fails { SmcError } {
+    let bytes: [u8; 2] = [(n >> 8).to_u8(), (n & 255).to_u8()]
+    let current = smc.read(key)?
+    smc.write(key, current.with(bytes))?
+}
+
+fn write_byte(mut smc: Smc, key: u32, x: u8) needs { Mac, std.Unsafe } fails { SmcError } {
+    let bytes: [u8; 1] = [x]
+    let current = smc.read(key)?
+    smc.write(key, current.with(bytes))?
+}

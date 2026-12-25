@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from FanBar (https://github.com/helson-lin/FanBar), Copyright 2024-2026 Jarin He.
+
+/// The CSV log, with FanBar's file names and columns.
+namespace fanbar
+
+/// Where the log goes on. Lives with the menu bar item.
+pub struct LogFile {
+    /// When the program started, for files that start with it.
+    started: str
+    /// The file in use, chosen for this base name and header.
+    path: str = ""
+    base: str = ""
+    header: str = ""
+}
+
+fn log_header(s: LogSettings) -> str {
+    let out = "Date,Time"
+    if s.temperatures { out.push(",CPU Average (C),GPU Average (C),SSD (C),Battery (C),Alert") }
+    if s.fans { out.push(",Main Fan (RPM),Fan Average (RPM),Fan Mode,Fan Target (RPM)") }
+    out
+}
+
+fn cell(c: Option<f64>) -> str { if c is .Some(x) { fixed(x.round(), 0) } else { "" } }
+
+fn log_row(s: LogSettings, day: str, time: str, t: Temperatures, fans: Vec<Fan>) -> str {
+    let out = "$day,$time"
+    if s.temperatures {
+        let hot: Vec<str> = []
+        if t.cpu is .Some(c) && c >= s.hot { hot.push("CPU") }
+        if t.gpu is .Some(c) && c >= s.hot { hot.push("GPU") }
+        out.push(",${cell(t.cpu)},${cell(t.gpu)},${cell(t.ssd)},${cell(t.battery)},${std.text.join(hot, " ")}")
+    }
+    if s.fans {
+        let main = ""
+        let average = ""
+        if fans.len() > 0 {
+            let sum: u64 = 0
+            for f in fans { sum += rpm(f.actual) }
+            main = "${rpm(fans[0].actual)}"
+            average = "${sum / fans.len()}"
+        }
+        // The menu bar item never controls the fans.
+        out.push(",$main,$average,automatic,")
+    }
+    out.push("\n")
+    out
+}
+
+/// The local date or time, as `strftime` writes it.
+pub fn clock_text(format: std.ffi.CStr) -> str needs { Mac } {
+    let now = Mac.clock_seconds(.None)
+    let parts: [u64; 8] = [0; 8]
+    let _ = Mac.local_time(mut now, mut parts)
+    let out: [u8; 64] = [0; 64]
+    let n = Mac.time_text(mut out, 64, format, parts)
+    std.text.from_utf8_lossy(out[0..n])
+}
+
+fn base_name(s: LogSettings, started: str, day: str) -> str {
+    if s.new_file == "never" { "FanBar Log" } else if s.new_file == "onStartup" { "FanBar Log $started" } else { "FanBar Log $day" }
+}
+
+fn has_header(path: str, header: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.read(path)
+    if r is .Ok(bytes) { std.text.starts_with(std.text.from_utf8_lossy(bytes), "\u{feff}$header\n") } else { false }
+}
+
+/// Adds one row. A file whose columns differ is left alone and a new one is started.
+pub fn LogFile.write(mut f: LogFile, s: LogSettings, folder: str, t: Temperatures, fans: Vec<Fan>) needs { Mac, std.sys.Fs } fails { std.sys.IoError } {
+    let day = clock_text(std.ffi.cstr_static("%Y-%m-%d"))
+    let header = log_header(s)
+    let base = "$folder/${base_name(s, f.started, day)}"
+    if base != f.base || header != f.header || !std.sys.Fs.exists(f.path)? {
+        std.sys.Fs.make_dir_all(folder)?
+        let path = "$base.csv"
+        let stamp = clock_text(std.ffi.cstr_static("%Y-%m-%d %H-%M-%S"))
+        let n: u64 = 0
+        while std.sys.Fs.exists(path)? && !has_header(path, header) {
+            path = "$base $stamp${if n == 0 { "" } else { " ($n)" }}.csv"
+            n += 1
+        }
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.write(path, std.bytes.of_str("\u{feff}$header\n"))? }
+        f.path = path
+        f.base = base
+        f.header = header
+    }
+    let file = std.sys.Fs.open(f.path, .Append)?
+    let row = log_row(s, day, clock_text(std.ffi.cstr_static("%H:%M:%S")), t, fans)
+    let bytes: [u8] = row
+    let written = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file)?
+    written?
+}
+
+test "rows and columns match FanBar's log" {
+    let s = LogSettings {}
+    let fans: Vec<Fan> = [Fan { index: 0, actual: 2000.0, minimum: 1.0, maximum: 2.0 }, Fan { index: 1, actual: 2101.0, minimum: 1.0, maximum: 2.0 }]
+    assert log_header(s) == "Date,Time,CPU Average (C),GPU Average (C),SSD (C),Battery (C),Alert,Main Fan (RPM),Fan Average (RPM),Fan Mode,Fan Target (RPM)"
+    let t = Temperatures { cpu: .Some(95.5), gpu: .Some(91.0), ssd: .Some(40.4) }
+    assert log_row(s, "2026-01-02", "03:04:05", t, fans) == "2026-01-02,03:04:05,96,91,40,,CPU GPU,2000,2050,automatic,\n"
+    assert log_row(LogSettings { temperatures: false }, "d", "t", t, []) == "d,t,,,automatic,\n"
+    assert base_name(s, "S", "D") == "FanBar Log D" && base_name(LogSettings { new_file: "never" }, "S", "D") == "FanBar Log"
+}
+
+test "a log goes on, and different columns start a new file" {
+    provide { std.sys.Host, Mac } {
+        let dir = std.r#test.TempDir.with_prefix("fanbar-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${dir.path()}/Logs"
+        let s = LogSettings { new_file: "never" }
+        let f = LogFile { started: "now" }
+        let t = Temperatures { cpu: .Some(50.0) }
+        f.write(s, folder, t, [])?
+        // Another run appends to the same file.
+        let again = LogFile { started: "later" }
+        again.write(s, folder, t, [])?
+        assert again.path == "$folder/FanBar Log.csv" && f.path == again.path
+        assert std.text.split(std.text.from_utf8_lossy(std.sys.Fs.read(f.path)?), "\n").len() == 4
+        s.fans = false
+        again.write(s, folder, t, [])?
+        assert again.path != f.path && std.sys.Fs.exists(again.path)?
+    }
+}

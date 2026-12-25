@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from FanBar (https://github.com/helson-lin/FanBar), Copyright 2024-2026 Jarin He.
+
+/// How busy the CPU, the GPU and the memory are.
+namespace fanbar
+
+const CPU_LOAD: i32 = 3
+const MEMORY: i32 = 4
+
+@derive(Copy, Eq, Show)
+pub struct Ticks { user: u32 = 0, system: u32 = 0, idle: u32 = 0, nice: u32 = 0 }
+
+fn since(now: u32, before: u32) -> u64 { ((now.to_u64() + 0x1_0000_0000) - before.to_u64()) & 0xffff_ffff }
+
+/// Busy time as a share of all time. The counters wrap at 32 bits.
+fn busy(before: Ticks, now: Ticks) -> Option<f64> {
+    let work = since(now.user, before.user) + since(now.system, before.system) + since(now.nice, before.nice)
+    let all = work + since(now.idle, before.idle)
+    if all == 0 { .None } else { .Some(work.to_f64() / all.to_f64()) }
+}
+
+pub fn read_ticks() -> Option<Ticks> needs { Mac } {
+    let v: [u32; 4] = [0; 4]
+    let n: u32 = 4
+    let host = Mac.host()
+    let r = Mac.host_numbers(host, CPU_LOAD, mut v, mut n)
+    if r != 0 { return .None }
+    .Some(Ticks { user: v[0], system: v[1], idle: v[2], nice: v[3] })
+}
+
+/// App and wired memory plus compressed memory, as a share of all memory.
+pub fn memory_load() -> Option<f64> needs { Mac } {
+    let v: [u32; 64] = [0; 64]
+    // The first 38 numbers of vm_statistics64.
+    let n: u32 = 38
+    if Mac.host_numbers64(Mac.host(), MEMORY, mut v, mut n) != 0 { return .None }
+    let page = system_number(std.ffi.cstr_static("hw.pagesize"))
+    let total = system_number(std.ffi.cstr_static("hw.memsize"))
+    if total == 0 { return .None }
+    memory_share(v[35].to_u64(), v[22].to_u64(), v[3].to_u64(), v[32].to_u64(), page, total)
+}
+
+fn memory_share(internal: u64, purgeable: u64, wired: u64, compressed: u64, page: u64, total: u64) -> Option<f64> {
+    let app = (if internal > purgeable { internal - purgeable } else { 0 }) + wired
+    .Some(std.num.min(1.0, ((app + compressed) * page).to_f64() / total.to_f64()))
+}
+
+fn system_number(name: std.ffi.CStr) -> u64 needs { Mac } {
+    let bytes: [u8; 8] = [0; 8]
+    let size: u64 = 8
+    if Mac.sysctl(name, mut bytes, mut size, .None, 0) != 0 { return 0 }
+    let out: u64 = 0
+    for i in 0..8 { out = out | (bytes[i].to_u64() << (i * 8)) }
+    out
+}
+
+pub fn gpu_load() -> Option<f64> needs { Mac } {
+    let .Some(matching) = Mac.io_matching(std.ffi.cstr_static("IOAccelerator")) else { return .None }
+    // The call takes over `matching`.
+    let service = Mac.io_service(0, matching)
+    if service == 0 { return .None }
+    let stats = with_string("PerformanceStatistics") { k => Mac.io_property(service, k, .None, 0) }
+    let _ = Mac.io_release(service)
+    let .Some(s) = stats else { return .None }
+    let out: Option<f64> = .None
+    if Mac.is_kind(s, Mac.dictionary_class()) || Mac.cf_type(s) == Mac.cf_dictionary_type() {
+        let n = with_string("Device Utilization %") { k => Mac.dictionary_get(s, k) }
+        if n is .Some(x) { out = .Some(std.num.max(0.0, std.num.min(1.0, Mac.number_value(x) / 100.0))) }
+    }
+    Mac.cf_release(s)
+    out
+}
+
+pub fn percent(x: Option<f64>) -> str { if x is .Some(f) { "${fixed((f * 100.0).round(), 0)}%" } else { "—" } }
+
+test "load is the busy share, also when a counter wraps" {
+    assert busy(Ticks {}, Ticks { user: 20, system: 5, idle: 75 }) == .Some(0.25)
+    assert busy(Ticks { user: 4294967290, idle: 10 }, Ticks { user: 4, idle: 20 }) == .Some(0.5)
+    assert busy(Ticks {}, Ticks {}) == .None
+    assert memory_share(100, 20, 10, 10, 4096, 409600) == .Some(1.0)
+    assert memory_share(20, 30, 10, 15, 4096, 409600) == .Some(0.25)
+    assert percent(.Some(0.126)) == "13%" && percent(.None) == "—"
+}
+
+test "this Mac's memory load is plausible" {
+    provide { Mac } {
+        assert memory_load() is .Some(m) && m > 0.05 && m <= 1.0
+        assert read_ticks() is .Some(_)
+    }
+}

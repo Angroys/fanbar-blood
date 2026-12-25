@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+/// A second process that hands the fans back if the controlling process dies without doing so.
+///
+/// A crash in Blood runs neither `defer` nor exit handlers. This covers a crash and `kill -9`.
+namespace fanbar
+
+const HOLDING: u8 = 'h'
+const RELEASED: u8 = 'r'
+/// A session of its own, so that Ctrl-C does not reach it, and no inherited files.
+const DETACHED: i16 = 0x4400
+
+@derive(Copy)
+pub struct Watchdog { pid: i32, input: i32 }
+
+/// Runs this program again. Files that are not given are shared with this process.
+fn spawn_self(args: Vec<str>, input: Option<i32>, output: Option<i32>, errors: Option<i32>) -> Option<i32> needs { Mac, std.Unsafe } {
+    let size: u32 = 4096
+    let path = Mac.room(4096, 1)
+    let pid: i32 = 0
+    let ok = Mac.own_path(path, mut size) == 0
+    let actions: u64 = 0
+    let attributes: u64 = 0
+    let _ = Mac.actions_new(mut actions)
+    let _ = Mac.spawn_new(mut attributes)
+    let _ = Mac.spawn_flags(mut attributes, DETACHED)
+    let files: [Option<i32>; 3] = [input, output, errors]
+    for i in 0..3 {
+        let to = i.to_i32()
+        let _ = if files[i] is .Some(fd) { Mac.actions_dup(mut actions, fd, to) } else { Mac.actions_keep(mut actions, to) }
+    }
+    provide { std.mem.Arena } {
+        let argv: Vec<u64> = [path.raw()]
+        for a in args { if (try std.ffi.CStr.from_str(a)) is .Ok(c) { argv.push(c.as_ptr()) } else { ok = false } }
+        argv.push(0)
+        if ok { ok = Mac.spawn(mut pid, path, mut actions, mut attributes, argv, Mac.environment().read()) == 0 }
+    }
+    let _ = Mac.actions_free(mut actions)
+    let _ = Mac.spawn_free(mut attributes)
+    Mac.free(path)
+    if ok { .Some(pid) } else { .None }
+}
+
+/// The two ends of a pipe: read and write.
+fn new_pipe() -> Option<(i32, i32)> needs { Mac } {
+    let ends: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ends) == 0 { .Some((ends[0], ends[1])) } else { .None }
+}
+
+/// Call after `Stop.install`: the new process inherits the ignored signals.
+pub fn Watchdog.start(simulate: bool) -> Watchdog needs { Mac, std.Unsafe } fails { Problem } {
+    let .Some(p) = new_pipe() else { fail Problem { why: "cannot start the watchdog" } }
+    let child = spawn_self(["watchdog", if simulate { "--simulate" } else { "--enable-fan-writes" }], .Some(p.0), .None, .None)
+    let _ = Mac.close(p.0)
+    let .Some(pid) = child else {
+        let _ = Mac.close(p.1)
+        fail Problem { why: "cannot start the watchdog" }
+    }
+    Watchdog { pid, input: p.1 }
+}
+
+/// Returns false if the watchdog is gone.
+pub fn Watchdog.tell(w: Watchdog, holding: bool) -> bool needs { Mac } {
+    let message: [u8; 1] = [if holding { HOLDING } else { RELEASED }]
+    Mac.write(w.input, message, 1) == 1
+}
+
+/// Ends the watchdog. If the fans are still held, it tries to hand them back once more.
+pub fn Watchdog.close(w: Watchdog) needs { Mac } {
+    let _ = Mac.close(w.input)
+    let status: i32 = 0
+    let _ = Mac.wait_for(w.pid, mut status, 0)
+}
+
+/// Waits until the controlling process is gone. Returns true if it still held the fans.
+pub fn wait_for_controller() -> bool needs { Mac } {
+    let last = RELEASED
+    let byte: [u8; 1] = [0]
+    while Mac.read(0, mut byte, 1) == 1 { last = byte[0] }
+    last == HOLDING
+}

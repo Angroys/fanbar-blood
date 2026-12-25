@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// The control rules are ported from FanBar (Copyright 2024-2026 Jarin He):
+// Sources/FanBar/FanController.swift and Sources/FanBarHelper/FanBarHelperService.swift.
+
+/// The control loop: apply a plan, watch for trouble, and always hand the fans back.
+namespace fanbar
+
+/// The curve's step limit is per update, so this matches the original's two seconds.
+const TICK_MS: u64 = 2000
+/// Sensors of an idle block drop out briefly. After about 30 seconds without any
+/// temperature the fans go back to macOS.
+const MAX_MISSING: u64 = 15
+
+pub enum Plan { Follow(Curve), Fixed(f32) }
+
+struct Controller {
+    plan: Plan
+    applied: Option<f32> = .None
+    started: bool = false
+    missing: u64 = 0
+}
+
+/// One update. Returns a line to show if the fans were changed.
+fn Controller.step(mut c: Controller, mut d: FanDriver, mut smc: Smc, mut sensors: SensorReader) -> Option<str> needs { Mac, std.Unsafe } fails { Problem } {
+    if !d.is_holding() {
+        // First run, or handed back for sleep: start again from the curve's own value.
+        c.applied = .None
+    } else {
+        match try d.all_manual(mut smc) {
+            .Ok(manual) => if !manual { fail Problem { why: "macOS or another program took the fans back" } }
+            .Err(e) => fail Problem { why: e.text() }
+        }
+    }
+    let request: Request = .Rpm(0.0)
+    let reason = ""
+    match c.plan {
+        .Fixed(rpm) => {
+            if c.applied is .Some(_) { return .None }
+            c.applied = .Some(rpm)
+            request = .Rpm(rpm)
+            reason = "fixed ${whole(rpm)} rpm"
+        }
+        .Follow(curve) => {
+            let .Some(celsius) = sensors.read_chip(mut smc).chip() else {
+                c.missing += 1
+                if !c.started || c.missing >= MAX_MISSING { fail Problem { why: "no CPU or GPU temperature is available" } }
+                return .None
+            }
+            c.missing = 0
+            let target = curve.next_fraction(celsius, c.applied)
+            if !curve.should_apply(target, c.applied) { return .None }
+            c.applied = .Some(target)
+            request = .Fraction(target)
+            reason = "${fixed(celsius, 0)} °C, ${whole(target * 100.0)} %"
+        }
+    }
+    match try d.set(mut smc, request) {
+        .Ok(targets) => {
+            c.started = true
+            let fans: Vec<str> = []
+            for t in targets { fans.push("fan ${t.0.index + 1} -> ${whole(t.1)} rpm") }
+            .Some("$reason: ${std.text.join(fans, ", ")}")
+        }
+        // A signal or sleep arrived; the loop finds out which.
+        .Err(e) => if e == .Interrupted { .None } else { fail Problem { why: e.text() } }
+    }
+}
+
+pub fn hand_back(mut d: FanDriver, mut smc: Smc) needs { Mac, std.Unsafe, std.sys.Stdio } fails { Problem } {
+    if !d.is_holding() { return }
+    let result = try d.restore_automatic(mut smc)
+    for _ in 0..3 {
+        if result is .Ok(_) { break }
+        sleep(500)
+        result = try d.restore_automatic(mut smc)
+    }
+    if result is .Err(e) { fail Problem { why: "COULD NOT HAND THE FANS BACK: ${e.text()}. Run `fanbar-blood restore`, or restart the Mac" } }
+    say("fans handed back to macOS")
+}
+
+/// Runs until a signal or an error, then restores automatic mode.
+pub fn run_control(mut smc: Smc, simulate: bool, plan: Plan) needs { Mac, std.Unsafe, std.sys.Stdio } fails { Problem } {
+    // Before the first write: from here on signals only end the loop below.
+    let stop = Stop.install()?
+    let watchdog = Watchdog.start(simulate)?
+    let d = FanDriver { wait: .Until(stop), watchdog: .Some(watchdog) }
+    let sensors = SensorReader { use_hid: !simulate }
+    let outcome = try control_loop(mut d, mut smc, mut sensors, plan, stop)
+    let restored = try hand_back(mut d, mut smc)
+    // Ends the watchdog, which tries once more if that failed.
+    watchdog.close()
+    let why = ""
+    if outcome is .Err(e) { why = e.why.clone() }
+    if restored is .Err(e) { why = if why.len() > 0 { "$why. ${e.why}" } else { e.why.clone() } }
+    if why.len() > 0 { fail Problem { why } }
+}
+
+fn control_loop(mut d: FanDriver, mut smc: Smc, mut sensors: SensorReader, plan: Plan, stop: Stop) needs { Mac, std.Unsafe, std.sys.Stdio } fails { Problem } {
+    let c = Controller { plan: plan.clone() }
+    while true {
+        let pool = Mac.pool_push()
+        if stop.is_asleep() {
+            if (try hand_back(mut d, mut smc)) is .Err(e) { say(e.why) }
+            stop.allow_sleep()
+        } else {
+            let line = try c.step(mut d, mut smc, mut sensors)
+            if line is .Err(e) { fail Problem { why: e.why.clone() } }
+            if line is .Ok(l) && l is .Some(l) { say(l) }
+        }
+        Mac.pool_pop(pool)
+        if stop.wait(TICK_MS) { return }
+    }
+}
+
+/// What the watchdog process does.
+pub fn run_watchdog(mut smc: Smc) needs { Mac, std.Unsafe, std.sys.Stdio } fails { Problem } {
+    if !wait_for_controller() { return }
+    say("the controller ended without handing the fans back; the watchdog does it now")
+    let d = FanDriver { holding: true }
+    hand_back(mut d, mut smc)?
+}

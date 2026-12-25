@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from FanBar (https://github.com/helson-lin/FanBar), Copyright 2024-2026 Jarin He.
+
+/// Settings, stored with FanBar's own key names, and how readings are written.
+namespace fanbar
+
+pub const DOMAIN: str = "dev.mor.fanbar-blood"
+const DISPLAY_KEY: str = "fanbar.menuBarDisplayMode"
+const UNIT_KEY: str = "fanbar.temperatureUnit"
+const LOG_KEY: str = "fanbar.temperatureLog.enabled"
+
+/// What the menu bar item shows, in FanBar's order.
+pub const DISPLAY_MODES: str = "iconOnly cpuTemperature fanSpeed temperatureAndFanSpeed"
+pub const UNITS: str = "system celsius fahrenheit"
+
+pub struct Settings {
+    pub display: str = "iconOnly"
+    pub unit: str = "system"
+    pub fahrenheit: bool = false
+    pub log: LogSettings = LogSettings {}
+}
+
+pub struct LogSettings {
+    pub enabled: bool = false
+    pub seconds: u64 = 10
+    /// Empty for the default folder.
+    pub folder: str = ""
+    /// `never`, `onStartup` or `daily`.
+    pub new_file: str = "daily"
+    pub temperatures: bool = true
+    pub fans: bool = true
+    /// Sensors at or above this many degrees Celsius are named in the Alert column.
+    pub hot: f64 = 90.0
+}
+
+fn stored(domain: str, key: str) -> Option<Obj> needs { Mac } { with_string(domain) { d => with_string(key) { k => Mac.pref_get(k, d) } } }
+
+fn stored_text(domain: str, key: str) -> str needs { Mac } {
+    let .Some(v) = stored(domain, key) else { return "" }
+    let out = if Mac.is_kind(v, Mac.string_class()) { text(.Some(v)) } else { "" }
+    Mac.cf_release(v)
+    out
+}
+
+fn stored_number(domain: str, key: str) -> Option<f64> needs { Mac } {
+    let .Some(v) = stored(domain, key) else { return .None }
+    let out: Option<f64> = if Mac.is_kind(v, Mac.number_class()) { .Some(Mac.number_value(v)) } else { .None }
+    Mac.cf_release(v)
+    out
+}
+
+fn stored_bool(domain: str, key: str, default: bool) -> bool needs { Mac } { if stored_number(domain, key) is .Some(n) { n != 0.0 } else { default } }
+
+fn one_of(value: str, choices: str, default: str) -> str { if std.text.split(choices, " ").contains(value) { value.clone() } else { default.clone() } }
+
+/// The unit chosen in System Settings, or else the one that the region uses.
+fn system_uses_fahrenheit() -> bool needs { Mac } {
+    let chosen = stored_text("NSGlobalDomain", "AppleTemperatureUnit")
+    if chosen != "" { return chosen == "Fahrenheit" }
+    let country = text(Mac.locale_region(Mac.locale(Mac.locale_class())))
+    country != "" && std.text.split("US BS BZ KY LR PW FM MH", " ").contains(country)
+}
+
+pub fn load_settings(domain: str) -> Settings needs { Mac } {
+    with_string(domain) { d => let _ = Mac.pref_sync(d) }
+    let unit = one_of(stored_text(domain, UNIT_KEY), UNITS, "system")
+    let fahrenheit = unit == "fahrenheit" || (unit == "system" && system_uses_fahrenheit())
+    let seconds = stored_number(domain, "fanbar.temperatureLog.intervalSeconds") ?? 10.0
+    let every: u64 = 10
+    for s in [2.0f64, 5.0, 10.0, 30.0, 60.0] { if s == seconds { every = s.to_u64() } }
+    let hot = (stored_number(domain, "fanbar.highTemperatureThresholdCelsius") ?? 90.0).round()
+    Settings {
+        // FanBar's stacked mode falls back to the same readings side by side.
+        display: if stored_text(domain, DISPLAY_KEY) == "temperatureOverFanSpeed" { "temperatureAndFanSpeed" } else { one_of(stored_text(domain, DISPLAY_KEY), DISPLAY_MODES, "iconOnly") }
+        unit
+        fahrenheit
+        log: LogSettings {
+            enabled: stored_bool(domain, LOG_KEY, false)
+            seconds: every
+            folder: stored_text(domain, "fanbar.temperatureLog.directoryPath")
+            new_file: one_of(stored_text(domain, "fanbar.temperatureLog.newLogPolicy"), "never onStartup daily", "daily")
+            temperatures: stored_bool(domain, "fanbar.temperatureLog.temperatures", true)
+            fans: stored_bool(domain, "fanbar.temperatureLog.fanSpeeds", true)
+            hot: if hot >= 60.0 && hot <= 105.0 { hot } else if hot > 105.0 { 105.0 } else { 60.0 }
+        }
+    }
+}
+
+pub fn save_setting(domain: str, key: str, value: Obj) needs { Mac } {
+    with_string(domain) { d =>
+        with_string(key) { k => Mac.pref_set(k, .Some(value), d) }
+        let _ = Mac.pref_sync(d)
+    }
+}
+
+/// 12345 becomes 12,345.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn rpm(x: f32) -> u64 { if x > 0.0 { x.round().to_u64() } else { 0 } }
+
+fn in_unit(celsius: f64, fahrenheit: bool) -> f64 { if fahrenheit { celsius * 9.0 / 5.0 + 32.0 } else { celsius } }
+
+/// `65°`
+pub fn compact(celsius: f64, fahrenheit: bool) -> str { "${fixed(in_unit(celsius, fahrenheit).round(), 0)}°" }
+
+/// `58.8 °C`
+pub fn one_decimal(celsius: f64, fahrenheit: bool) -> str { "${fixed(in_unit(celsius, fahrenheit), 1)} ${if fahrenheit { "°F" } else { "°C" }}" }
+
+test "numbers look as in FanBar" {
+    assert grouped(0) == "0" && grouped(950) == "950" && grouped(3200) == "3,200" && grouped(1234567) == "1,234,567"
+    assert compact(64.6, false) == "65°" && compact(65.0, true) == "149°"
+    assert one_decimal(58.8, false) == "58.8 °C" && one_decimal(58.8, true) == "137.8 °F"
+}
+
+/// Uses a throwaway preferences domain, which is a path.
+test "settings use FanBar's keys and defaults" {
+    provide { std.sys.Host, Mac } {
+        let dir = std.r#test.TempDir.with_prefix("fanbar-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let domain = "${dir.path()}/domain"
+        let pool = Mac.pool_push()
+        let s = load_settings(domain)
+        assert s.display == "iconOnly" && s.unit == "system" && !s.log.enabled && s.log.seconds == 10 && s.log.new_file == "daily" && s.log.hot == 90.0
+        save_setting(domain, DISPLAY_KEY, string("fanSpeed"))
+        save_setting(domain, UNIT_KEY, string("fahrenheit"))
+        save_setting(domain, LOG_KEY, Mac.number(Mac.number_class(), 1))
+        save_setting(domain, "fanbar.temperatureLog.intervalSeconds", Mac.number(Mac.number_class(), 7))
+        save_setting(domain, "fanbar.highTemperatureThresholdCelsius", Mac.number(Mac.number_class(), 200))
+        let t = load_settings(domain)
+        assert t.display == "fanSpeed" && t.fahrenheit && t.log.enabled && t.log.seconds == 10 && t.log.hot == 105.0
+        save_setting(domain, DISPLAY_KEY, string("nonsense"))
+        assert load_settings(domain).display == "iconOnly"
+        Mac.pool_pop(pool)
+    }
+}

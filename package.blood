@@ -1,0 +1,10 @@
+Package {
+    name: "fanbar"
+    version: "0.1.0"
+    entry: "fanbar.main"
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "IOKit"] }
+    }
+}

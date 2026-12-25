@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace fanbar
+
+priv fn offline() -> SensorReader { SensorReader { use_hid: false } }
+priv fn named_curve(name: str) -> Plan { .Follow(preset(name) ?? Curve.new([])) }
+
+/// Sets the only temperature of the simulated Mac. 0 is not plausible, so it counts as missing.
+priv fn heat(mut smc: Smc, celsius: f32) { smc.sim.set_float("Tp01", celsius) }
+
+test "follows the curve and skips needless writes" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = FanDriver {}
+        let s = offline()
+        let c = Controller { plan: named_curve("extreme") }
+        heat(mut smc, 60.0)
+        assert c.step(mut d, mut smc, mut s)? == .Some("60 °C, 70 %: fan 1 -> 4200 rpm, fan 2 -> 4550 rpm")
+        assert smc.sim.rpm("F0Tg") == 4200.0
+        let writes = smc.sim.writes
+        assert c.step(mut d, mut smc, mut s)? == .None
+        assert smc.sim.writes == writes
+        // Rate limited: 70 % may only rise to 75 %.
+        heat(mut smc, 95.0)
+        assert c.step(mut d, mut smc, mut s)? is .Some(_)
+        assert smc.sim.rpm("F0Tg") == 4500.0
+    }
+}
+
+test "a cold Mac gets the minimum speed, not zero" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = FanDriver {}
+        let s = offline()
+        let c = Controller { plan: named_curve("silent") }
+        heat(mut smc, 30.0)
+        assert c.step(mut d, mut smc, mut s)? is .Some(_)
+        assert smc.sim.rpm("F0Tg") == 1200.0 && smc.sim.rpm("F1Tg") == 1300.0
+    }
+}
+
+test "never starts without a temperature" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = FanDriver {}
+        let s = offline()
+        let c = Controller { plan: named_curve("silent") }
+        heat(mut smc, 0.0)
+        assert (try c.step(mut d, mut smc, mut s)) is .Err(_)
+        assert smc.sim.writes == 0
+    }
+}
+
+test "gives up when the temperature stays missing" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = FanDriver {}
+        let s = offline()
+        let c = Controller { plan: named_curve("silent") }
+        heat(mut smc, 60.0)
+        assert c.step(mut d, mut smc, mut s)? is .Some(_)
+        heat(mut smc, 0.0)
+        for _ in 1..MAX_MISSING { assert c.step(mut d, mut smc, mut s)? == .None }
+        assert (try c.step(mut d, mut smc, mut s)) is .Err(_)
+    }
+}
+
+test "stops when someone else takes the fans" {
+    provide { Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let d = FanDriver {}
+        let s = offline()
+        let c = Controller { plan: .Fixed(3000.0) }
+        assert c.step(mut d, mut smc, mut s)? is .Some(_)
+        assert c.step(mut d, mut smc, mut s)? == .None
+        smc.sim.set_byte("F1md", 3)
+        assert (try c.step(mut d, mut smc, mut s)) == .Err(Problem { why: "macOS or another program took the fans back" })
+    }
+}
+
+/// Sends made-up power messages. Root 0 belongs to nobody, so no real sleep is answered.
+test "sleep interrupts control and the plan is applied again after it" {
+    provide { std.sys.Host, Mac, std.Unsafe } {
+        let smc = Smc.simulate(Sim.apple_silicon())
+        let stop = Stop { queue: -1, state: power_state() }
+        let d = FanDriver { wait: .Until(stop) }
+        let s = offline()
+        let c = Controller { plan: .Fixed(3000.0) }
+        assert c.step(mut d, mut smc, mut s)? is .Some(_)
+        on_power(stop.state, 0, WILL_SLEEP, 1)
+        assert stop.is_asleep() && !stop.is_stopped()
+        hand_back(mut d, mut smc)?
+        stop.allow_sleep()
+        assert !stop.state.read().is_pending
+        assert smc.sim.byte_at("F0md") == 0
+        on_power(stop.state, 0, HAS_POWERED_ON, 0)
+        assert !stop.is_asleep()
+        assert c.step(mut d, mut smc, mut s)? is .Some(_)
+        assert smc.sim.byte_at("F0md") == 1 && smc.sim.rpm("F0Tg") == 3000.0
+    }
+}

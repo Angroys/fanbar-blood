@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+/// `self-test`: runs this program against its simulated SMC and stops it with real signals.
+/// Nothing here can reach the hardware: every run passes `--simulate` or must be refused.
+namespace fanbar
+
+/// Reads until the end, or up to and including the first line break.
+fn read_all(fd: i32, one_line: bool) -> str needs { Mac } {
+    let out: Vec<u8> = []
+    let byte: [u8; 1] = [0]
+    while Mac.read(fd, mut byte, 1) == 1 {
+        out.push(byte[0])
+        if one_line && byte[0] == '\n' { break }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The process's result as `waitpid` gives it: 0 is success, 9 is `kill -9`.
+fn finish(pid: i32) -> i32 needs { Mac } {
+    let status: i32 = -1
+    let _ = Mac.wait_for(pid, mut status, 0)
+    status
+}
+
+fn check(ok: bool, what: str, output: str, mut failed: u64) needs { std.sys.Stdio } {
+    say("${if ok { "ok  " } else { "FAIL" }} $what")
+    if !ok { failed += 1; say("     it printed: $output") }
+}
+
+pub fn self_test() -> str needs { Mac, std.Unsafe, std.sys.Stdio } fails { Problem } {
+    let failed: u64 = 0
+    let signals: Vec<(str, i32)> = [("HUP", 1), ("INT", 2), ("QUIT", 3), ("TERM", 15), ("TSTP", 18), ("USR1", 30), ("USR2", 31), ("KILL", 9)]
+    for s in signals {
+        let .Some(p) = new_pipe() else { fail Problem { why: "cannot make a pipe" } }
+        let child = spawn_self(["control", "--simulate", "--preset", "balanced"], .None, .Some(p.1), .None)
+        let _ = Mac.close(p.1)
+        let .Some(pid) = child else { fail Problem { why: "cannot start the test program" } }
+        let first = read_all(p.0, true)
+        let _ = Mac.kill(pid, s.1)
+        // The watchdog shares this pipe, so this waits for it too.
+        let rest = read_all(p.0, false)
+        let _ = Mac.close(p.0)
+        let status = finish(pid)
+        let killed = s.1 == 9
+        let by_watchdog = std.text.contains(rest, "watchdog")
+        let ok = std.text.contains(first, "fan 1 -> ") && std.text.contains(rest, "fans handed back to macOS") && by_watchdog == killed && status == (if killed { 9 } else { 0 })
+        check(ok, "SIG${s.0}: the fans are handed back${if killed { " by the watchdog" } else { "" }}", "$first$rest", mut failed)
+    }
+    let refused: Vec<Vec<str>> = [["control", "--rpm", "3000"], ["restore"], ["watchdog"]]
+    for args in refused {
+        let .Some(p) = new_pipe() else { fail Problem { why: "cannot make a pipe" } }
+        let child = spawn_self(args, .None, .None, .Some(p.1))
+        let _ = Mac.close(p.1)
+        let out = read_all(p.0, false)
+        let _ = Mac.close(p.0)
+        let status = if child is .Some(pid) { finish(pid) } else { 0 }
+        check(status != 0 && std.text.contains(out, "--enable-fan-writes"), "${args[0]} is refused without the flag", out, mut failed)
+    }
+    if failed > 0 { fail Problem { why: "$failed checks failed" } }
+    "all checks passed\n"
+}

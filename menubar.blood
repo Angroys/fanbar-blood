@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+/// The menu bar item. It only ever holds a read-only SMC connection.
+namespace fanbar
+
+/// As FanBar.
+const REFRESH_SECONDS: f64 = 2.0
+/// Lets macOS combine this wake-up with others.
+const TOLERANCE_SECONDS: f64 = 0.5
+const ACCESSORY: i64 = 1
+const PROHIBITED: i64 = 2
+
+/// Blood has no global variables, so this lives in extra bytes of the app's Objective-C class.
+/// Main thread only.
+@derive(Copy)
+pub struct Tray {
+    delegate: Obj
+    port: u32
+    sensors: SensorReader = SensorReader {}
+    fan_count: u64
+    button: Option<Obj> = .None
+    rows: [Option<Obj>; 12] = [.None; 12]
+    timer: Option<Obj> = .None
+    menu_open: bool = false
+    hidden: bool
+    /// Place in `DISPLAY_MODES`.
+    display: u64 = 0
+    fahrenheit: bool = false
+    log_on: bool = false
+    /// When the last row was written, 0 for never.
+    logged_at: u64 = 0
+    log_started: Obj
+    log_path: Option<Obj> = .None
+    log_base: Option<Obj> = .None
+    log_header: Option<Obj> = .None
+    ticks: Option<Ticks> = .None
+    cpu_load: Option<f64> = .None
+    display_rows: [Option<Obj>; 4] = [.None; 4]
+    unit_rows: [Option<Obj>; 3] = [.None; 3]
+    log_row: Option<Obj> = .None
+}
+
+/// Hidden test runs keep their settings apart.
+fn Tray.domain(t: Tray) -> str { if t.hidden { "$DOMAIN.hidden-test" } else { DOMAIN.clone() } }
+
+fn check_row(row: Option<Obj>, on: bool) needs { Mac } { if row is .Some(r) { Mac.set_state(r, if on { 1 } else { 0 }) } }
+
+fn Tray.apply_settings(mut t: Tray) needs { Mac } {
+    let s = load_settings(t.domain())
+    t.fahrenheit = s.fahrenheit
+    t.log_on = s.log.enabled
+    let modes = std.text.split(DISPLAY_MODES, " ")
+    for i in 0..modes.len() {
+        if modes[i] == s.display { t.display = i }
+        check_row(t.display_rows[i], modes[i] == s.display)
+    }
+    let units = std.text.split(UNITS, " ")
+    for i in 0..units.len() { check_row(t.unit_rows[i], units[i] == s.unit) }
+    check_row(t.log_row, s.log.enabled)
+}
+
+/// A click on a settings row; the tag says which.
+fn Tray.choose(mut t: Tray, tag: i64) needs { Mac, std.Unsafe, std.sys.Fs } {
+    let n = tag.to_u64()
+    if n < 10 { save_setting(t.domain(), "fanbar.menuBarDisplayMode", string(std.text.split(DISPLAY_MODES, " ")[n])) }
+    else if n < 20 { save_setting(t.domain(), "fanbar.temperatureUnit", string(std.text.split(UNITS, " ")[n - 10])) }
+    else {
+        save_setting(t.domain(), "fanbar.temperatureLog.enabled", Mac.number(Mac.number_class(), if t.log_on { 0 } else { 1 }))
+        t.logged_at = 0
+    }
+    t.apply_settings()
+    t.refresh()
+}
+
+/// Adds a row to the log when one is due. A failed write is tried again after the interval.
+fn Tray.log(mut t: Tray, temperatures: Temperatures, fans: Vec<Fan>) needs { Mac, std.sys.Fs } {
+    let s = load_settings(t.domain()).log
+    let now = uptime_ms()
+    if t.logged_at != 0 && now - t.logged_at + 500 < s.seconds * 1000 { return () }
+    // A hidden test run only logs to a folder that was chosen for it.
+    if t.hidden && s.folder == "" { return () }
+    let folder = if s.folder != "" { s.folder.clone() } else { "${text(.Some(Mac.home()))}/Library/Application Support/fanbar-blood/Logs" }
+    t.logged_at = now
+    let f = LogFile { started: text(.Some(t.log_started)), path: text(t.log_path), base: text(t.log_base), header: text(t.log_header) }
+    let old = f.path.clone()
+    if (try f.write(s, folder, temperatures, fans)) is .Err(_) { return () }
+    if old == f.path && t.log_path is .Some(_) { return () }
+    for o in [t.log_path, t.log_base, t.log_header] { if o is .Some(x) { Mac.release(x) } }
+    t.log_path = .Some(string(f.path))
+    t.log_base = .Some(string(f.base))
+    t.log_header = .Some(string(f.header))
+}
+
+fn tray_storage() -> std.ffi.MutPtr<Tray> needs { Mac, std.Unsafe } {
+    let c = Mac.find_class(std.ffi.cstr_static("MORFanBarTray")) ?? Mac.object_class()
+    std.ffi.MutPtr.from_raw<Tray>(Mac.class_storage(c).raw())
+}
+
+fn rename(o: Obj, title: str) needs { Mac } { with_string(title) { t => Mac.set_title(o, t) } }
+
+fn Tray.start_timer(mut t: Tray) needs { Mac, std.Unsafe, std.sys.Fs } {
+    t.refresh()
+    let timer = Mac.retain(Mac.timer(Mac.timer_class(), REFRESH_SECONDS, t.delegate, selector("tick:"), .None, true))
+    Mac.timer_tolerance(timer, TOLERANCE_SECONDS)
+    // Common modes, so that an open menu stays live.
+    Mac.loop_timer(Mac.current_loop(Mac.loop_class()), timer, Mac.common_modes().read())
+    t.stop_timer()
+    t.timer = .Some(timer)
+}
+
+fn Tray.stop_timer(mut t: Tray) needs { Mac } {
+    if t.timer is .Some(old) {
+        Mac.timer_end(old)
+        Mac.release(old)
+    }
+    t.timer = .None
+}
+
+fn Tray.refresh(mut t: Tray) needs { Mac, std.Unsafe, std.sys.Fs } {
+    let now = read_ticks()
+    if t.ticks is .Some(before) { if now is .Some(n) { t.cpu_load = busy(before, n) } }
+    t.ticks = now
+    let smc = Smc.from_port(t.port)
+    let hottest: Option<f64> = .None
+    // The icon alone needs no readings.
+    if t.display == 1 || t.display == 3 { hottest = t.sensors.cpu_hottest(mut smc) }
+    let speeds: Vec<Option<f32>> = []
+    if t.display >= 2 { for i in 0..t.fan_count { speeds.push(try read_actual(mut smc, i)) } }
+    // The connection is opened again if it was lost.
+    t.port = smc.port
+    let title = bar_title(t.display, hottest, speeds, t.fahrenheit)
+    if t.button is .Some(b) {
+        // Redrawing the menu bar costs more than reading the sensors.
+        if text(Mac.title(b)) != title { rename(b, title) }
+    }
+    if t.menu_open || t.log_on { t.refresh_details() }
+}
+
+fn Tray.refresh_details(mut t: Tray) needs { Mac, std.Unsafe, std.sys.Fs } {
+    let smc = Smc.from_port(t.port)
+    let temperatures = t.sensors.read(mut smc)
+    let fans: Vec<Fan> = []
+    if (try read_fans(mut smc)) is .Ok(f) { fans = f.clone() }
+    t.port = smc.port
+    if t.log_on { t.log(temperatures, fans) }
+    if !t.menu_open { return () }
+    let lines = menu_lines(temperatures, fans, t.fan_count, t.fahrenheit)
+    for l in ["CPU load: ${percent(t.cpu_load)}", "Memory: ${percent(memory_load())}", "GPU load: ${percent(gpu_load())}"] { lines.push(l.clone()) }
+    for i in 0..lines.len() { if t.rows[i] is .Some(row) { rename(row, lines[i]) } }
+}
+
+/// What FanBar shows next to its icon in each display mode.
+fn bar_title(display: u64, hottest: Option<f64>, speeds: Vec<Option<f32>>, fahrenheit: bool) -> str {
+    let degrees = if hottest is .Some(c) { compact(c, fahrenheit) } else { "—°" }
+    let sum: u64 = 0
+    let n: u64 = 0
+    for s in speeds { if s is .Some(x) { sum += rpm(x); n += 1 } }
+    // The average of all fans.
+    let speed = if n == 0 { "— RPM" } else { grouped((sum + n / 2) / n) }
+    if display == 1 { degrees } else if display == 2 { speed } else if display == 3 { "$degrees · $speed" } else { "" }
+}
+
+fn short_degrees(c: Option<f64>, fahrenheit: bool) -> str { if c is .Some(x) { "${compact(x, fahrenheit)}${if fahrenheit { "F" } else { "C" }}" } else { "—" } }
+
+/// Always the same number of lines, so that menu rows can be reused.
+fn menu_lines(t: Temperatures, fans: Vec<Fan>, fan_count: u64, fahrenheit: bool) -> Vec<str> {
+    let lines: Vec<str> = [
+        "CPU: ${short_degrees(t.cpu, fahrenheit)} (hottest ${short_degrees(t.cpu_hottest, fahrenheit)})"
+        "GPU: ${short_degrees(t.gpu, fahrenheit)}"
+        "SSD: ${short_degrees(t.ssd, fahrenheit)}"
+        "Battery: ${short_degrees(t.battery, fahrenheit)}"
+    ]
+    for i in 0..fan_count {
+        lines.push(if i < fans.len() { "Fan ${i + 1}: ${grouped(rpm(fans[i].actual))} RPM (${grouped(rpm(fans[i].minimum))}–${grouped(rpm(fans[i].maximum))})" } else { "Fan ${i + 1}: —" })
+    }
+    if fan_count == 0 { lines.push("This Mac has no fans") }
+    lines
+}
+
+/// Every message to the delegate: the timer, the menu and the display.
+@c_fn("fb_message")
+pub fn on_message(this: Obj, cmd: Sel, sender: Option<Obj>) {
+    provide { Mac, std.Unsafe, std.sys.Host } {
+        let at = tray_storage()
+        let t = at.read()
+        let name = Mac.sel_name(cmd) ?? ""
+        if name == "tick:" { t.refresh() }
+        else if name == "menuWillOpen:" { t.menu_open = true; t.apply_settings(); t.refresh_details() }
+        else if name == "menuDidClose:" { t.menu_open = false }
+        else if name == "screensDidSleep:" { t.stop_timer() }
+        else if name == "screensDidWake:" { t.start_timer() }
+        else if name == "choose:" { if sender is .Some(item) { t.choose(Mac.tag(item)) } }
+        at.write(t)
+        if name == "finish:" { finish_smoke(t) }
+    }
+}
+
+/// With `smoke`, shows nothing and prints what it would show after this many seconds.
+pub fn run_menubar(move smc: Smc, smoke: Option<u64>) needs { Mac, std.Unsafe, std.sys.Fs } fails { Problem } {
+    let fans: u64 = 0
+    match try fan_count(mut smc) { .Ok(n) => fans = n, .Err(e) => fail Problem { why: e.text() } }
+    let app = Mac.app(Mac.app_class())
+    let hidden = smoke is .Some(_)
+    let _ = Mac.app_policy(app, if hidden { PROHIBITED } else { ACCESSORY })
+
+    let .Some(class) = Mac.class_pair(Mac.object_class(), std.ffi.cstr_static("MORFanBarTray"), std.mem.size_of<Tray>() + 16) else { fail Problem { why: "the app's class exists already" } }
+    for name in ["tick:", "menuWillOpen:", "menuDidClose:", "screensDidSleep:", "screensDidWake:", "choose:", "finish:"] {
+        let _ = Mac.class_method(class, selector(name), Mac.at_message().raw(), std.ffi.cstr_static("v@:@"))
+    }
+    Mac.class_register(class)
+    let t = Tray { delegate: Mac.new(class), port: smc.port, fan_count: fans, hidden, log_started: string(clock_text(std.ffi.cstr_static("%Y-%m-%d %H-%M-%S"))) }
+
+    let menu = Mac.new(Mac.menu_class())
+    Mac.menu_auto(menu, false)
+    Mac.set_delegate(menu, .Some(t.delegate))
+    let lines = menu_lines(Temperatures {}, [], fans, false)
+    for l in ["CPU load: —", "Memory: —", "GPU load: —"] { lines.push(l.clone()) }
+    for i in 0..lines.len() {
+        let row = add_item(menu, lines[i], .None, "")
+        Mac.set_enabled(row, false)
+        t.rows[i] = .Some(row)
+    }
+    Mac.menu_add(menu, Mac.separator(Mac.item_class()))
+    let shows = submenu(menu, "Menu bar shows")
+    let shown = ["Icon only", "CPU temperature", "Fan speed", "Temperature and fan speed"]
+    for i in 0..4 { t.display_rows[i] = .Some(choice(shows, shown[i], t.delegate, i.to_i64())) }
+    let units = submenu(menu, "Temperature unit")
+    let named = ["System", "Celsius (°C)", "Fahrenheit (°F)"]
+    for i in 0..3 { t.unit_rows[i] = .Some(choice(units, named[i], t.delegate, i.to_i64() + 10)) }
+    t.log_row = .Some(choice(menu, "Record temperature log (CSV)", t.delegate, 20))
+    Mac.menu_add(menu, Mac.separator(Mac.item_class()))
+    // `terminate:` goes to the application through the responder chain.
+    let _ = add_item(menu, "Quit fanbar-blood", .Some(selector("terminate:")), "q")
+
+    // -1 makes the item as wide as its title.
+    let status = Mac.retain(Mac.status_new(Mac.bar(Mac.bar_class()), -1.0))
+    // macOS remembers a hidden item by name; another name keeps the next normal start visible.
+    if hidden { Mac.status_name(status, .Some(string("hidden-test"))); Mac.status_visible(status, false) }
+    Mac.status_menu(status, .Some(menu))
+    t.button = Mac.status_button(status)
+    if t.button is .Some(b) {
+        // Digits of equal width stop the item from jittering. 0.23 is the medium weight.
+        Mac.set_font(b, Mac.digits_font(Mac.font_class(), 12.0, 0.23))
+        // The fan has had a different name in each of these macOS versions.
+        for name in ["fan.fill", "fanblades.fill", "wind"] {
+            let found = with_string(name) { n => Mac.symbol(Mac.image_class(), n, .None) }
+            if found is .Some(image) {
+                Mac.set_image(b, .Some(image))
+                // The image comes before the title.
+                Mac.image_position(b, 7)
+                break
+            }
+        }
+        with_string("fanbar-blood") { n => Mac.set_tip(b, n) }
+    }
+    t.apply_settings()
+
+    let center = Mac.workspace_center(Mac.workspace(Mac.workspace_class()))
+    Mac.observe(center, t.delegate, selector("screensDidSleep:"), .Some(Mac.name_screens_slept().read()), .None)
+    Mac.observe(center, t.delegate, selector("screensDidWake:"), .Some(Mac.name_screens_woke().read()), .None)
+    t.start_timer()
+    tray_storage().write(t)
+    if smoke is .Some(seconds) {
+        let timer = Mac.timer(Mac.timer_class(), seconds.to_f64(), t.delegate, selector("finish:"), .None, false)
+        Mac.loop_timer(Mac.current_loop(Mac.loop_class()), timer, Mac.common_modes().read())
+    }
+    Mac.app_run(app)
+}
+
+/// Everything in the menu lives as long as the app.
+fn add_item(menu: Obj, title: str, action: Option<Sel>, key: str) -> Obj needs { Mac } {
+    let o = with_string(title) { t => with_string(key) { k => Mac.item_init(Mac.alloc(Mac.item_class()), t, action, k) } }
+    Mac.menu_add(menu, o)
+    o
+}
+
+fn submenu(menu: Obj, title: str) -> Obj needs { Mac } {
+    let sub = Mac.new(Mac.menu_class())
+    Mac.set_submenu(add_item(menu, title, .None, ""), .Some(sub))
+    sub
+}
+
+fn choice(menu: Obj, title: str, target: Obj, tag: i64) -> Obj needs { Mac } {
+    let o = add_item(menu, title, .Some(selector("choose:")), "")
+    Mac.set_target(o, .Some(target))
+    Mac.set_tag(o, tag)
+    o
+}
+
+fn click(t: Tray, row: Option<Obj>) needs { Mac } { Mac.send(t.delegate, selector("choose:"), row) }
+
+/// Plays the messages that a user and the display would cause, then prints the item and its rows.
+fn finish_smoke(t: Tray) needs { Mac, std.Unsafe, std.sys.Stdio } {
+    for name in ["screensDidSleep:", "screensDidWake:", "menuWillOpen:", "tick:", "menuDidClose:"] { Mac.send(t.delegate, selector(name), .None) }
+    let ok = true
+    for i in 0..4 {
+        click(t, t.display_rows[i])
+        let now = tray_storage().read()
+        say("shows ${std.text.split(DISPLAY_MODES, " ")[i]}: ${if now.button is .Some(b) { text(Mac.title(b)) } else { "none" }}")
+        if now.display != i { ok = false }
+    }
+    click(t, t.unit_rows[2])
+    if !tray_storage().read().fahrenheit { ok = false }
+    click(t, t.unit_rows[1])
+    let before = tray_storage().read()
+    click(t, t.log_row)
+    if tray_storage().read().log_on == before.log_on { ok = false }
+    click(t, t.log_row)
+    let now = tray_storage().read()
+    say("title: ${if now.button is .Some(b) { text(Mac.title(b)) } else { "none" }}")
+    for r in now.rows { if r is .Some(row) { say("row: ${text(Mac.title(row))}") } }
+    ok = ok && now.button is .Some(_) && now.timer is .Some(_) && !now.menu_open
+    say(if ok { "ok" } else { "FAIL" })
+    Mac.quit(if ok { 0 } else { 1 })
+}
+
+test "titles match FanBar's display modes" {
+    let fans: Vec<Option<f32>> = [.Some(1512.0), .Some(2601.0)]
+    assert bar_title(0, .Some(51.6), fans, false) == ""
+    assert bar_title(1, .Some(51.6), fans, false) == "52°" && bar_title(1, .Some(50.0), fans, true) == "122°"
+    assert bar_title(2, .None, fans, false) == "2,057"
+    assert bar_title(3, .Some(60.0), [.Some(0.0)], false) == "60° · 0"
+    assert bar_title(3, .None, [.None], false) == "—° · — RPM"
+}
+
+test "the number of menu lines never changes" {
+    let counts: Vec<u64> = [0, 1, 2]
+    for n in counts { assert menu_lines(Temperatures {}, [], n, false).len() == 4 + (if n == 0 { 1 } else { n }) }
+}

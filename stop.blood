@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+/// Turns termination signals and sleep into ordinary return values, so that the fans can be handed
+/// back in normal code instead of a signal handler or another thread.
+///
+/// A fan left in manual mode through sleep can make the SMC refuse every later mode change, so the
+/// fans go back to macOS first, as in the original.
+namespace fanbar
+
+/// HUP, INT, QUIT, TERM, TSTP, USR1 and USR2: every signal that would otherwise end or suspend the
+/// process, apart from crashes and SIGKILL/SIGSTOP, which cannot be caught.
+const SIGNALS: [i32; 7] = [1, 2, 3, 15, 18, 30, 31]
+const SIGPIPE: i32 = 13
+const IGNORE: u64 = 1
+const FILTER_SIGNAL: i16 = -6
+const ADD_AND_CLEAR: u16 = 0x21
+
+const CAN_SLEEP: u32 = 0xe0000270
+const WILL_SLEEP: u32 = 0xe0000280
+const HAS_POWERED_ON: u32 = 0xe0000300
+
+/// What `on_power` and `Stop` share. Both run on the main thread.
+@derive(Copy)
+@repr(C)
+pub struct Power {
+    root: u32 = 0
+    stopped: bool = false
+    asleep: bool = false
+    /// The sleep that waits for an answer.
+    pending: i64 = 0
+    is_pending: bool = false
+    /// Something arrived that ends a wait.
+    news: bool = false
+}
+
+@derive(Copy)
+pub struct Stop { queue: i32, state: std.ffi.MutPtr<Power> }
+
+fn power_state() -> std.ffi.MutPtr<Power> needs { Mac, std.Unsafe } {
+    let at = std.ffi.MutPtr.from_raw<Power>(Mac.room(1, std.mem.size_of<Power>()).raw())
+    at.write(Power {})
+    at
+}
+
+/// From here on the signals above no longer end the process: call `wait`.
+pub fn Stop.install() -> Stop needs { Mac, std.Unsafe } fails { Problem } {
+    let queue = Mac.kqueue()
+    if queue < 0 { fail Problem { why: "cannot handle signals" } }
+    for number in SIGNALS {
+        let event = KEvent { ident: number.to_u64(), filter: FILTER_SIGNAL, flags: ADD_AND_CLEAR }
+        if Mac.kevent_add(queue, mut event, 1, .None, 0, .None) < 0 { fail Problem { why: "cannot handle signals" } }
+        // kqueue still reports signals that are ignored.
+        let _ = Mac.signal(number, IGNORE)
+    }
+    let _ = Mac.signal(SIGPIPE, IGNORE)
+    let run_loop = Mac.cf_loop()
+    let mode = Mac.default_mode().read()
+    // A signal makes the queue readable, which ends the run loop's wait.
+    let ok = false
+    if Mac.fd_new(.None, queue, 0, Mac.at_wake(), .None) is .Some(f) {
+        Mac.fd_enable(f, 1)
+        if Mac.fd_source(.None, f, 0) is .Some(s) { Mac.loop_add(run_loop, s, mode); ok = true }
+    }
+    if !ok { fail Problem { why: "cannot handle signals" } }
+
+    let state = power_state()
+    let port: u64 = 0
+    let notifier: u32 = 0
+    let root = Mac.power_watch(state, mut port, Mac.at_power(), mut notifier)
+    if root == 0 || port == 0 { fail Problem { why: "cannot watch for system sleep, so fan control would be unsafe" } }
+    let .Some(source) = Mac.power_source(port) else { fail Problem { why: "cannot watch for system sleep, so fan control would be unsafe" } }
+    state.write(Power { root })
+    Mac.loop_add(run_loop, source, mode)
+    Stop { queue, state }
+}
+
+/// Sleeps without polling. Returns true if a signal has arrived, and returns early when the Mac is
+/// about to sleep or woke up.
+pub fn Stop.wait(s: Stop, ms: u64) -> bool needs { Mac, std.Unsafe } {
+    let end = uptime_ms() + ms
+    while true {
+        if s.is_stopped() { return true }
+        let now = uptime_ms()
+        let left = if end > now { end - now } else { 0 }
+        // 1: nothing to wait for, which would make this return at once for ever.
+        let broken = Mac.loop_run(Mac.default_mode().read(), left.to_f64() / 1000.0, 1) == 1
+        let event = KEvent {}
+        let none = TimeSpec {}
+        // An error stops control too.
+        let signalled = Mac.kevent_get(s.queue, .None, 0, mut event, 1, mut none) != 0
+        let p = s.state.read()
+        let news = p.news
+        p.news = false
+        if broken || signalled { p.stopped = true }
+        s.state.write(p)
+        if p.stopped { return true }
+        if news || uptime_ms() >= end { return false }
+    }
+    true
+}
+
+pub fn Stop.is_stopped(s: Stop) -> bool needs { std.Unsafe } { s.state.read().stopped }
+pub fn Stop.is_asleep(s: Stop) -> bool needs { std.Unsafe } { s.state.read().asleep }
+
+/// Lets the Mac go to sleep, which waits for this answer.
+pub fn Stop.allow_sleep(s: Stop) needs { Mac, std.Unsafe } {
+    let p = s.state.read()
+    if p.is_pending {
+        let _ = Mac.power_allow(p.root, p.pending)
+        p.is_pending = false
+        s.state.write(p)
+    }
+}
+
+@c_fn("fb_wake")
+pub fn on_wake(f: Obj, kinds: u64, context: Option<std.ffi.Ptr<u8>>) {}
+
+@c_fn("fb_power")
+pub fn on_power(state: std.ffi.MutPtr<Power>, service: u32, message: u32, id: i64) {
+    provide { Mac, std.Unsafe } {
+        let p = state.read()
+        if message == CAN_SLEEP { let _ = Mac.power_allow(p.root, id) }
+        if message == WILL_SLEEP {
+            p.asleep = true
+            p.pending = id
+            p.is_pending = true
+            p.news = true
+        }
+        if message == HAS_POWERED_ON {
+            p.asleep = false
+            p.news = true
+        }
+        state.write(p)
+    }
+}

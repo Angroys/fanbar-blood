@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Ported from FanBar (https://github.com/helson-lin/FanBar), Copyright 2024-2026 Jarin He.
+
+/// The commands of FanBar's `fanbar` tool: the same words, output and exit codes.
+///
+/// FanBar's tool asks the running app, which switches modes through a signed root helper. This
+/// one reads the sensors itself, and refuses to switch modes: only `control` can do that.
+namespace fanbar
+
+pub const VERSION: str = "0.1.0"
+pub const PRESET_NAMES: str = "Silent Balanced Performance Extreme"
+
+pub const TOOL_USAGE: str = """
+Usage: fanbar-blood <command> [options]
+
+Commands:
+  status                    Mode, preset, fans and temperatures
+  temps                     CPU, GPU and SSD temperatures
+  preset list               Presets you can switch to
+  preset set <name>         Refused: needs FanBar's signed control service
+  mode auto|curve           Refused, for the same reason
+  mode fixed <rpm>          Refused, for the same reason
+  help                      Show this help
+  version                   Show the version
+
+Options:
+  --hold                    Accepted with preset set, mode curve and mode fixed
+  --json                    Print the reply as JSON
+  --no-launch               Accepted; no app is ever started
+
+Not in FanBar's tool:
+
+"""
+
+@derive(Eq, Show)
+pub enum Ask { Help, Version, Status, Temps, ListPresets, SetPreset(str), Auto, FollowCurve, FixedSpeed(u64) }
+
+@derive(Eq, Show)
+pub struct Invocation { pub ask: Ask, pub json: bool }
+
+fn is_tool_word(w: str) -> bool { std.text.split("help version status temps preset mode", " ").contains(w) }
+
+/// `None` when the words belong to one of this program's own commands.
+pub fn parse_tool(args: Vec<str>) -> Option<Invocation> fails { Problem } {
+    let words: Vec<str> = []
+    let json = false
+    let hold = false
+    let ours = args.len() == 0
+    for a in args {
+        if a == "-h" || a == "--help" { return .Some(Invocation { ask: .Help, json }) }
+        if a == "--version" { return .Some(Invocation { ask: .Version, json }) }
+        if a == "--json" { json = true }
+        else if a == "--hold" { hold = true }
+        else if a == "--no-launch" {}
+        else {
+            if words.len() == 0 && !is_tool_word(a) && !std.text.starts_with(a, "--") { ours = true }
+            if ours { break }
+            if std.text.starts_with(a, "--") { fail Problem { why: "Unknown option $a." } }
+            words.push(a.clone())
+            if a == "help" || a == "version" { break }
+        }
+    }
+    if ours { return .None }
+    let ask = parse_words(words)?
+    let can_hold = match ask { .SetPreset(_) => true, .FollowCurve => true, .FixedSpeed(_) => true, _ => false }
+    if hold && !can_hold { fail Problem { why: "--hold only applies to preset set, mode curve and mode fixed." } }
+    .Some(Invocation { ask, json })
+}
+
+fn exactly(words: Vec<str>, n: u64) fails { Problem } { if words.len() > n { fail Problem { why: "Unexpected argument \"${words[n]}\"." } } }
+
+fn parse_words(words: Vec<str>) -> Ask fails { Problem } {
+    if words.len() == 0 { return .Help }
+    let first = words[0]
+    let second = if words.len() > 1 { words[1].clone() } else { "" }
+    if first == "help" { return .Help }
+    if first == "version" { return .Version }
+    if first == "status" { exactly(words, 1)?; return .Status }
+    if first == "temps" { exactly(words, 1)?; return .Temps }
+    if first == "preset" {
+        if second == "list" { exactly(words, 2)?; return .ListPresets }
+        if second == "set" {
+            let name: Vec<str> = []
+            for i in 2..words.len() { name.push(words[i].clone()) }
+            if name.len() == 0 { fail Problem { why: "preset set needs a preset name." } }
+            return .SetPreset(std.text.join(name, " "))
+        }
+        fail Problem { why: "Use \"preset list\" or \"preset set <name>\"." }
+    }
+    if second == "auto" { exactly(words, 2)?; return .Auto }
+    if second == "curve" { exactly(words, 2)?; return .FollowCurve }
+    if second == "fixed" {
+        let n: Option<u64> = if words.len() == 3 { try std.num.parse_u64(words[2]) } else { .None }
+        let .Some(speed) = n else { fail Problem { why: "mode fixed needs a positive RPM, e.g. mode fixed 3000." } }
+        if speed == 0 { fail Problem { why: "mode fixed needs a positive RPM, e.g. mode fixed 3000." } }
+        return .FixedSpeed(speed)
+    }
+    fail Problem { why: "Use \"mode auto\", \"mode curve\" or \"mode fixed <rpm>\"." }
+}
+
+fn temperature_lines(t: Temperatures, fahrenheit: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows: Vec<(str, Option<f64>)> = [("CPU", t.cpu), ("GPU", t.gpu), ("SSD", t.ssd)]
+    for r in rows { if r.1 is .Some(c) { out.push("${r.0}:     ${one_decimal(c, fahrenheit)}") } }
+    out
+}
+
+fn tool_status(t: Temperatures, fans: Vec<Fan>, fahrenheit: bool) -> str {
+    let lines: Vec<str> = ["Mode:    $AUTOMATIC", "Helper:  not enabled. Use `fanbar-blood control` to change fan modes."]
+    for f in fans { lines.push("Fan ${f.index + 1}:   ${grouped(rpm(f.actual))} RPM (${grouped(rpm(f.minimum))}–${grouped(rpm(f.maximum))})") }
+    for l in temperature_lines(t, fahrenheit) { lines.push(l.clone()) }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+const AUTOMATIC: str = "macOS automatic control"
+const REFUSED: str = "Changing fan modes needs FanBar's signed control service, which this port does not have. See `fanbar-blood help` for `control`."
+
+fn tool_presets() -> str {
+    let out = ""
+    for name in std.text.split(PRESET_NAMES, " ") {
+        let key = preset_key(name)
+        out.push("${if name == "Balanced" { "*" } else { " " }} $key${std.text.repeat(" ", 11 - key.len())}  $name\n")
+    }
+    out
+}
+
+fn preset_key(name: str) -> str {
+    if name == "Silent" { "silent" } else if name == "Balanced" { "balanced" } else if name == "Performance" { "performance" } else { "extreme" }
+}
+
+/// Whether FanBar would know this preset: its key or name in any case, or its token.
+fn known_preset(name: str) -> bool needs { Mac } {
+    let wanted = with_string(std.text.trim(name)) { s => text(.Some(Mac.lowercase(s))) }
+    if preset(wanted) is .Some(_) { return true }
+    std.text.split("builtin:0 builtin:1 builtin:2 builtin:3", " ").contains(wanted)
+}
+
+/// As Swift's encoder writes it: whole numbers without a fraction.
+fn json_double(x: f64) -> str { if x == x.round() { fixed(x, 0) } else { "$x" } }
+
+fn json_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() { if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else { out.push_char(c) } }
+    out.push("\"")
+    out
+}
+
+fn json_status(t: Temperatures, fans: Vec<Fan>, fahrenheit: bool) -> str {
+    let out = "  \"status\" : {\n"
+    if t.cpu is .Some(c) { out.push("    \"cpuCelsius\" : ${json_double(c)},\n") }
+    if fans.len() == 0 { out.push("    \"fans\" : [\n\n    ],\n") } else {
+        let list: Vec<str> = []
+        for f in fans { list.push("      {\n        \"currentRPM\" : ${rpm(f.actual)},\n        \"index\" : ${f.index},\n        \"maximumRPM\" : ${rpm(f.maximum)},\n        \"minimumRPM\" : ${rpm(f.minimum)}\n      }") }
+        out.push("    \"fans\" : [\n${std.text.join(list, ",\n")}\n    ],\n")
+    }
+    if t.gpu is .Some(c) { out.push("    \"gpuCelsius\" : ${json_double(c)},\n") }
+    out.push("    \"helperEnabled\" : false,\n    \"mode\" : \"automatic\",\n    \"preset\" : \"builtin:1\",\n    \"presetName\" : \"Balanced\",\n")
+    if t.ssd is .Some(c) { out.push("    \"ssdCelsius\" : ${json_double(c)},\n") }
+    out.push("    \"temperatureUnit\" : \"${if fahrenheit { "fahrenheit" } else { "celsius" }}\"\n  }")
+    out
+}
+
+fn json_presets() -> str {
+    let list: Vec<str> = []
+    let i: u64 = 0
+    for name in std.text.split(PRESET_NAMES, " ") {
+        list.push("    {\n      \"builtIn\" : true,\n      \"id\" : \"builtin:$i\",\n      \"key\" : \"${preset_key(name)}\",\n      \"name\" : \"$name\",\n      \"selected\" : ${name == "Balanced"}\n    }")
+        i += 1
+    }
+    "  \"presets\" : [\n${std.text.join(list, ",\n")}\n  ]"
+}
+
+/// What to print, and the exit code: 0, or 1 if the command was refused.
+pub fn answer(v: Invocation, t: Temperatures, fans: Vec<Fan>, fahrenheit: bool) -> (str, bool) needs { Mac } {
+    let refusal = match v.ask {
+        .SetPreset(name) => if known_preset(name) { REFUSED.clone() } else { "Unknown preset \"$name\". Available: silent, balanced, performance, extreme" }
+        .Auto => REFUSED.clone()
+        .FollowCurve => REFUSED.clone()
+        .FixedSpeed(_) => REFUSED.clone()
+        _ => ""
+    }
+    let ok = refusal == ""
+    let lists = v.ask == .ListPresets
+    if v.json {
+        let message = if !ok { refusal.clone() } else if lists { "" } else { AUTOMATIC.clone() }
+        let unknown = !ok && refusal != REFUSED
+        let rest = if lists { ",\n${json_presets()}" } else if unknown { "" } else { ",\n${json_status(t, fans, fahrenheit)}" }
+        // Keys are sorted, and "presets" comes after "ok".
+        return ("{\n  \"message\" : ${json_text(message)},\n  \"ok\" : $ok$rest\n}\n", ok)
+    }
+    if !ok { return (refusal, false) }
+    if lists { return (tool_presets(), true) }
+    if v.ask == .Temps {
+        let lines = temperature_lines(t, fahrenheit)
+        return (if lines.len() == 0 { "No temperature readings yet.\n" } else { "${std.text.join(lines, "\n")}\n" }, true)
+    }
+    (tool_status(t, fans, fahrenheit), true)
+}
+
+priv fn ask(line: str) -> Result<Option<Invocation>, Problem> { try parse_tool(std.text.split(line, " ")) }
+priv fn plain(move a: Ask) -> Result<Option<Invocation>, Problem> { .Ok(.Some(Invocation { ask: a, json: false })) }
+
+test "understands every command of FanBar's tool" {
+    assert ask("status") == plain(.Status) && ask("temps --no-launch") == plain(.Temps)
+    assert ask("status --json") == .Ok(.Some(Invocation { ask: .Status, json: true }))
+    assert ask("preset list") == plain(.ListPresets) && ask("preset set Late Night --hold") == plain(.SetPreset("Late Night"))
+    assert ask("mode auto") == plain(.Auto) && ask("mode curve --hold") == plain(.FollowCurve) && ask("mode fixed 3200") == plain(.FixedSpeed(3200))
+    assert ask("--help") == plain(.Help) && ask("--version") == plain(.Version) && ask("version") == plain(.Version)
+    assert ask("sensors") == .Ok(.None) && ask("control --rpm 1") == .Ok(.None)
+}
+
+test "reports the same mistakes as FanBar's tool" {
+    let cases: Vec<(str, str)> = [
+        ("status extra", "Unexpected argument \"extra\"."), ("status --nope", "Unknown option --nope."), ("preset", "Use \"preset list\" or \"preset set <name>\".")
+        ("preset set", "preset set needs a preset name."), ("mode fixed 0", "mode fixed needs a positive RPM, e.g. mode fixed 3000."), ("mode", "Use \"mode auto\", \"mode curve\" or \"mode fixed <rpm>\".")
+        ("status --hold", "--hold only applies to preset set, mode curve and mode fixed.")
+    ]
+    for c in cases { assert ask(c.0) == .Err(Problem { why: c.1.clone() }) }
+}
+
+test "prints readings as FanBar's tool does" {
+    provide { Mac } {
+        let t = Temperatures { cpu: .Some(58.84), gpu: .Some(50.0) }
+        let fans: Vec<Fan> = [Fan { index: 0, actual: 2549.6, minimum: 1200.0, maximum: 7199.0 }]
+        let (out, ok) = answer(Invocation { ask: .Status, json: false }, t, fans, false)
+        assert ok && std.text.starts_with(out, "Mode:    macOS automatic control\n")
+        assert std.text.ends_with(out, "Fan 1:   2,550 RPM (1,200–7,199)\nCPU:     58.8 °C\nGPU:     50.0 °C\n")
+        let (json, _) = answer(Invocation { ask: .Status, json: true }, t, fans, true)
+        assert std.text.contains(json, "    \"cpuCelsius\" : 58.84,\n") && std.text.contains(json, "    \"gpuCelsius\" : 50,\n") && std.text.contains(json, "\"temperatureUnit\" : \"fahrenheit\"")
+        let (list, _) = answer(Invocation { ask: .ListPresets, json: false }, t, fans, false)
+        assert list == "  silent       Silent\n* balanced     Balanced\n  performance  Performance\n  extreme      Extreme\n"
+    }
+}
+
+test "mode switches are refused and never reach the fans" {
+    provide { Mac } {
+        let asks: Vec<Ask> = [.Auto, .FollowCurve, .FixedSpeed(3000), .SetPreset("Extreme"), .SetPreset("builtin:2")]
+        for a in asks { assert answer(Invocation { ask: a.clone(), json: false }, Temperatures {}, [], false) == (REFUSED.clone(), false) }
+        let (why, ok) = answer(Invocation { ask: .SetPreset("Nope"), json: false }, Temperatures {}, [], false)
+        assert !ok && why == "Unknown preset \"Nope\". Available: silent, balanced, performance, extreme"
+    }
+}
