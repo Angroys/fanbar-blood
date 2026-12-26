@@ -1,8 +1,6 @@
-# fanbar-blood
+# fanbar-blood: a FanBar alternative in Blood for macOS temperatures and fan speeds
 
-Temperatures and fan speed in the macOS menu bar, plus a guarded command line fan controller.
-Part of Mac on Blood. A port of the core of [FanBar](https://github.com/helson-lin/FanBar), written only in
-[Blood](https://github.com/anomalyco/blood), which is a pre-alpha language.
+fanbar-blood is a partial port of the core of [FanBar](https://github.com/helson-lin/FanBar), written only in [Blood](https://github.com/anomalyco/blood), that shows temperatures, fan speeds and CPU, memory and GPU load in the macOS menu bar alongside a guarded command line fan tool. It is part of Mac on Blood for Apple silicon Mac users running macOS 15 who want a lighter sensor monitor and CLI compatible with FanBar's status output and CSV logs. Building it needs Blood 0.0.23 and the Xcode Command Line Tools, and Macs without fans show temperatures only. Blood is a pre-alpha language, this first version is not a full copy of FanBar yet, and its fan control writes use an undocumented Apple interface that can damage your Mac and has never been tested on real fans.
 
 Needs macOS 15 on Apple silicon, Blood 0.0.23 and the Xcode Command Line Tools.
 
@@ -37,6 +35,8 @@ defaults write dev.mor.fanbar-blood fanbar.temperatureLog.directoryPath /some/fo
 
 > **Not a full copy yet.** This first version does part of what FanBar does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Fan control
 
@@ -91,3 +91,17 @@ keeps history and samples more of the system.
 [GPL-3.0](LICENSE) only. FanBar is Copyright 2024-2026 Jarin He. The fan mode work by Alexander
 Goodkind and the sensor names from Stats by Serhiy Mytrovtsiy are under the MIT license; see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Questions
+
+### Can fanbar-blood replace FanBar on macOS?
+
+No, this first version is written in pre-alpha Blood and covers only part of what FanBar does. It is missing menu-based fan control, the privileged helper, saved custom presets, a curve editor, panel and settings windows, charts, temperature and memory alerts, separate system metric items, disk and per-core stats, Raycast and widget extensions, an app bundle, and open at login. Real fan writes, real sleep, Intel Macs, and how the visible menu bar item looks have never been tested.
+
+### Is fanbar-blood fan control safe to use compared to FanBar?
+
+No, the README warns that fan control uses an undocumented Apple SMC interface, can damage your Mac, and has only been tested against a simulated SMC rather than real fans. Control runs as root with --enable-fan-writes, clamps targets to SMC limits, and starts a watchdog process to hand fans back to macOS on signals, errors, sleep, or crashes. Even with those guards, Blood is pre-alpha and real fan writes have never been tried.
+
+### How much memory and CPU does fanbar-blood use compared to FanBar?
+
+In measurements by this project across two hidden 60-second runs reading every 2 seconds, fanbar-blood used 10.8 to 10.9 MB of memory and 0.2 to 0.4 s of CPU time versus 12.7 MB and 0.7 to 0.9 s for FanBar 0.16.0. FanBar was built with its updater, windows, notifications and helper connection switched off for that comparison, though it still keeps history and samples more of the system.
